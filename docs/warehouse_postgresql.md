@@ -74,3 +74,51 @@ Cualquier desviación lanza `ValueError` dentro del bloque transaccional y provo
 | `5` | Transitorio de conexión/transporte | Conexión rechazada o caída (`08000`, `08001`, `08003`, `08004`, `08006`, `Connection refused`), servidor iniciando/apagándose (`57P01`, `57P02`, `57P03`), saturación/bloqueo temporal (`53300`, `40001`, `40P01`, `55P03`) | **Único caso reintentable** (`ejecutar_con_reintentos`) |
 
 **Protección de credenciales:** `sanitizar_secreto()` redacta cualquier URI `postgresql://usuario:***@...`, pares `password=***` y el valor literal o URL-decoded de la contraseña extraída de `WAREHOUSE_DSN` / `PGPASSWORD` antes de escribir en `stderr`, `stdout`, JSON o excepciones.
+
+---
+
+## 6. Vistas Analíticas y Garantía Anti-Fan-Out (`src/warehouse/views.sql`)
+
+Todas las vistas se despliegan con `CREATE OR REPLACE VIEW` (sin `DROP VIEW`) durante `inicializar_esquema()`:
+
+| Vista | Grano | Filas (ventana 2023–2025) | Notas de diseño |
+|---|---|---:|---|
+| `vw_macro_mensual` | `(fecha_id)` | **36** | Pivotea las 3 series BCRP (`es_macro = TRUE`). Rezagos `*_lag1` y primeras diferencias `delta_*` calculados **por calendario exacto** (`(fecha - INTERVAL '1 month')::date`), nunca por `LAG()` ciego sobre filas del panel. |
+| `vw_panel_bancario_mensual` | `(fecha_id, banco_id, tipo_credito_id)` | **432** | Pivotea los 3 indicadores SBS (`es_macro = FALSE`), conservando los 5 bancos MVP y `Total Banca Múltiple` (`es_agregado_sistema`). Reconciliación: `432 × 3 = 1,296` celdas no nulas (`+ 108` celdas macro = `1,404`). |
+| `vw_panel_5_bancos_mensual` | `(fecha_id, banco_id, tipo_credito_id)` | **360** | Filtra `es_agregado_sistema = FALSE`: exclusivamente los 5 bancos individuales MVP (`BCP`, `BBVA`, `Interbank`, `Scotiabank`, `Mibanco`). |
+| `vw_panel_bancario_macro_mensual` | `(fecha_id, banco_id, tipo_credito_id)` | **432** | `JOIN` estrictamente `N:1` entre `vw_panel_bancario_mensual` y `vw_macro_mensual` por `fecha_id` (**cero multiplicación de filas**). |
+| `vw_panel_5_bancos_macro_mensual` | `(fecha_id, banco_id, tipo_credito_id)` | **360** | `JOIN` estrictamente `N:1` entre `vw_panel_5_bancos_mensual` y `vw_macro_mensual` por `fecha_id`. |
+
+---
+
+## 7. Consultas Analíticas de Solo Lectura (`src/warehouse/queries.py`) y Notas Metodológicas
+
+Todas las consultas se ejecutan dentro de una transacción PostgreSQL explícitamente de solo lectura (`SET TRANSACTION READ ONLY`):
+
+- **Q1 (`anclas_sistema` — Nivel 1):** consulta sobre `Total Banca Múltiple` / `Consumo` en `2023-01`, `2024-01` y `2025-01`. Distingue explícitamente las **3 anclas verificadas de Tasa Activa MN** (`49.82`, `57.45`, `60.43`) frente a los **valores del CSV aprobado** de Morosidad y Créditos Directos.
+- **Q2 (`resumen_bancos_cartera` — Nivel 1):** resumen de 36 meses por `(banco_id, tipo_credito_id)` sobre `vw_panel_5_bancos_mensual` (`10` grupos, `360` observaciones; excluye `Total Banca Múltiple` y `Macro`).
+- **Q3 (`brecha_vs_sistema` — Nivel 1):** brecha mensual en puntos porcentuales de cada uno de los 5 bancos MVP frente a `Total Banca Múltiple` (`360` filas en total; `10` por mes filtrado).
+- **Q4 (`relacion_morosidad_macro` — Nivel 2):** correlaciones de Pearson (niveles y primeras diferencias por calendario, contemporáneas y rezago $t-1$) calculadas **agregadas por cartera** (`6` filas) e **intra-banco** (`30` filas) sobre `vw_panel_5_bancos_macro_mensual` (excluyendo `Total Banca Múltiple`), reportando el tamaño muestral `N` y **sin p-valores**.
+
+### Advertencias metodológicas obligatorias
+1. **Asimetría temporal de Tasa Activa MN:** El reporte SBS de tasas activas en moneda nacional corresponde a una **ventana móvil de 30 días** con corte a inicio de mes, mientras `Morosidad` (`B-2362`), `Créditos Directos` (`B-2334`) y las series BCRP reflejan cierre o promedio mensual calendario.
+2. **Lenguaje de relación, no causalidad:** Q4 reporta únicamente asociación lineal observada; no implica causalidad.
+3. **Alcance exploratorio de Q4:** Q4 opera sobre la **muestra completa 2023–2025** con fines descriptivos/exploratorios. **No se utiliza para seleccionar features, calibrar umbrales P75 ni entrenar modelos ML** (que respetan el split temporal *out-of-time* `<= 2024-12` / `>= 2025-01`).
+
+---
+
+## 8. Evidencia de Validación Punta a Punta en Docker Compose (03/12/2026)
+
+Ejecutada sobre un proyecto aislado único (`-p historico-airflow-d8ee6c17e9`) en `ext4` externo al repositorio, sin tocar `dags/` ni `src/orquestacion/` y usando únicamente la CLI (`warehouse-init` y `warehouse-cli` bajo `profiles: [warehouse]`):
+
+- **Imagen validada construida:** `historico-airflow:warehouse-24b`, ID `sha256:bfc82b36882b83b3c450dbc9d80026183f74693fabef1d198e6168ba4635d390` (`3,913,307,662` bytes lógicos); ambos `pip check`, `validate.py` golden master y `16/16` pruebas SDK Airflow (`0.157 s`) pasaron en el build.
+- **Disco antes → después (`/` ext4 `/dev/nvme0n1p5`):** `18 GiB → 17 GiB` libres (`docker system df` imágenes: `23 / 9.86 GB → 24 / 10.55 GB`).
+- **Aislamiento de red y credenciales:** `docker inspect` confirmó `{"5432/tcp":null}` en `postgres-warehouse` (cero puertos publicados al host); `WAREHOUSE_DSN` inyectado exclusivamente vía `secrets/warehouse-client.env` (`0600`) fuera del repositorio, nunca en argumentos `--dsn`.
+- **Flujo comprobado:**
+  1. `data-init` (`network_mode: none`): `init` + `verify initial` OK (`manifest_sha256: 62aea591...`).
+  2. Publicación de `v1` (`v-78480bd2...`) y repetición `v2` (`v-e2f0232e...`, `publication_base = v1`).
+  3. `warehouse-init`: `completo: true` (7 tablas, 5 vistas, `UNIQUE`, 5 FKs).
+  4. `loader load` con `--version` y `--expected-manifest-sha256`: `v1` cargada (`1,404` hechos, `diferencia_simetrica_contenido: 0`), repetición de `v1` idempotente (`already-loaded`), avance a `v2` (`filas_actualizadas: 0`, `current_version_id: v2`) y rechazo con **código `3`** al intentar recargar `v1`.
+  5. `queries --query all --json`: 3 anclas verificadas (`49.820000`, `57.450000`, `60.430000`), `10` filas Q2, `10` filas Q3 (`2025-12`), `6` filas por cartera y `30` intra-banco en Q4 (`incluye_p_valores: false`).
+  6. Reinicio de `postgres-warehouse` y `loader verify --store /store/historico --version v2 --json`: `status: "verified"`, `1,404` hechos, `diferencia_simetrica_contenido: 0`.
+- **Limpieza verificada:** antes de `down -v` se listaron contenedores y volúmenes del proyecto único (`historico-airflow-d8ee6c17e9-postgres-warehouse-1` y `historico-airflow-d8ee6c17e9_warehouse-data`). Tras `down -v` del proyecto único, `diff -u` confirmó que los `66` contenedores y `18` volúmenes preexistentes del host quedaron intactos. Comandos y salidas completas conservados fuera de Git en `../warehouse-e2e-24b-VIryDF/`.

@@ -75,7 +75,7 @@ jobs:
           REQUIRE_WAREHOUSE_DB: "1"
         run: |
           python -m src.warehouse.db
-          python -m pytest tests/test_warehouse_schema.py tests/test_warehouse_loader.py -v
+          python -m pytest tests/test_warehouse_schema.py tests/test_warehouse_loader.py tests/test_warehouse_queries.py -v
 
   airflow-image-and-tests:
     runs-on: ubuntu-latest

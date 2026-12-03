@@ -13,6 +13,7 @@ import psycopg
 
 ENV_WAREHOUSE_DSN = "WAREHOUSE_DSN"
 RUTA_SCHEMA = Path(__file__).resolve().with_name("schema.sql")
+RUTA_VIEWS = Path(__file__).resolve().with_name("views.sql")
 TABLAS_ESQUEMA = (
     "dim_banco",
     "dim_fecha",
@@ -21,6 +22,13 @@ TABLAS_ESQUEMA = (
     "etl_carga_version",
     "etl_warehouse_estado",
     "fact_indicador_financiero",
+)
+VISTAS_ESQUEMA = (
+    "vw_macro_mensual",
+    "vw_panel_5_bancos_macro_mensual",
+    "vw_panel_5_bancos_mensual",
+    "vw_panel_bancario_macro_mensual",
+    "vw_panel_bancario_mensual",
 )
 CONSTRAINT_UNICIDAD_FACT = "uq_fact_indicador_grano"
 
@@ -230,6 +238,14 @@ def leer_schema_sql() -> str:
     return contenido
 
 
+def leer_views_sql() -> str:
+    """Lee el DDL de vistas analíticas (solo CREATE OR REPLACE VIEW) desde el paquete."""
+    contenido = RUTA_VIEWS.read_text(encoding="utf-8")
+    if not contenido.strip():
+        raise ValueError(f"El archivo de vistas está vacío: {RUTA_VIEWS}")
+    return contenido
+
+
 def resolver_dsn(dsn: str | None = None) -> str:
     """Obtiene el DSN del warehouse desde argumento explícito o WAREHOUSE_DSN."""
     valor = dsn if dsn is not None else os.environ.get(ENV_WAREHOUSE_DSN)
@@ -247,11 +263,13 @@ def conectar(dsn: str | None = None, *, connect_timeout: int = 10) -> psycopg.Co
 
 
 def inicializar_esquema(conn: psycopg.Connection) -> tuple[str, ...]:
-    """Aplica el DDL (incluyendo migración aditiva en línea) de forma atómica e idempotente."""
+    """Aplica schema.sql (migración en línea) y views.sql de forma atómica e idempotente."""
     ddl = leer_schema_sql()
+    vistas = leer_views_sql()
     with conn.transaction():
         with conn.cursor() as cur:
             cur.execute(ddl)
+            cur.execute(vistas)
         estado = verificar_esquema(conn)
         if not estado["completo"]:
             raise ValueError(f"Esquema incompleto tras inicialización: {estado}")
@@ -259,7 +277,7 @@ def inicializar_esquema(conn: psycopg.Connection) -> tuple[str, ...]:
 
 
 def verificar_esquema(conn: psycopg.Connection) -> dict:
-    """Comprueba tablas, columnas migradas, restricción UNIQUE del grano y FKs reales en PostgreSQL."""
+    """Comprueba tablas, vistas, columnas migradas, UNIQUE del grano y FKs reales en PostgreSQL."""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -271,6 +289,16 @@ def verificar_esquema(conn: psycopg.Connection) -> dict:
             """
         )
         tablas_presentes = {fila[0] for fila in cur.fetchall()}
+
+        cur.execute(
+            """
+            SELECT table_name
+            FROM information_schema.views
+            WHERE table_schema = 'public'
+            ORDER BY table_name
+            """
+        )
+        vistas_presentes = {fila[0] for fila in cur.fetchall()}
 
         cur.execute(
             """
@@ -301,6 +329,7 @@ def verificar_esquema(conn: psycopg.Connection) -> dict:
         "filas_sin_cambio",
     }
     faltantes = sorted(set(TABLAS_ESQUEMA) - tablas_presentes)
+    vistas_faltantes = sorted(set(VISTAS_ESQUEMA) - vistas_presentes)
     columnas_faltantes = sorted(columnas_migracion_requeridas - columnas_carga)
     tiene_unicidad = any(
         nombre == CONSTRAINT_UNICIDAD_FACT and tipo == "u"
@@ -311,6 +340,7 @@ def verificar_esquema(conn: psycopg.Connection) -> dict:
     )
     completo = (
         not faltantes
+        and not vistas_faltantes
         and not columnas_faltantes
         and tiene_unicidad
         and len(claves_foraneas) == 5
@@ -319,6 +349,8 @@ def verificar_esquema(conn: psycopg.Connection) -> dict:
         "completo": completo,
         "tablas_presentes": sorted(tablas_presentes & set(TABLAS_ESQUEMA)),
         "tablas_faltantes": faltantes,
+        "vistas_presentes": sorted(vistas_presentes & set(VISTAS_ESQUEMA)),
+        "vistas_faltantes": vistas_faltantes,
         "columnas_migracion_faltantes": columnas_faltantes,
         "tiene_unicidad_grano": tiene_unicidad,
         "claves_foraneas_fact": claves_foraneas,

@@ -18,7 +18,7 @@ TESTS = {
     "test_historico_cli_json.py", "test_historico_publish.py", "test_publication_package.py",
     "test_historico_ingest.py", "test_historico_ingest_rebuild.py",
     "test_adaptador_cli.py", "test_train_models.py",
-    "test_warehouse_schema.py", "test_warehouse_loader.py",
+    "test_warehouse_schema.py", "test_warehouse_loader.py", "test_warehouse_queries.py",
 }
 AIRFLOW_TESTS = {"test_historico_mensual.py"}
 DAGS = {"historico_mensual.py"}
