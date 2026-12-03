@@ -27,3 +27,9 @@ Thumbs.db
 # (Opcional) Si tus Excels pesaran gigabytes, los ignorarías aquí, 
 # pero como son reportes pequeños de la SBS, puedes dejarlos 
 # para que tu profesor los vea en GitHub.
+
+# Archivos locales de seguimiento, contexto IA e informe académico (no versionados)
+CONTEXTO_PARA_IA.md
+estado.md
+planning.md
+docs/historico/academico/Informe_Parcial_Pipeline_Riesgo_Bancario.md

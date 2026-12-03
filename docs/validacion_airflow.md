@@ -69,7 +69,7 @@ Los 30 minutos son un presupuesto inicial para CI, no una garantía derivada de
 este build local. Falta medir un runner remoto sin la base disponible, su pico
 de RAM y su consumo máximo de disco durante la construcción.
 
-La verificación remota de esta rama queda pendiente hasta ejecutar Actions.
+La indicación de verificación remota pendiente corresponde a aquella revisión local. El estado actual de Actions debe comprobarse directamente en GitHub Actions.
 Se conserva la [limitación histórica de inspección remota del digest](../docker/airflow/README.md#resultado-de-los-ajustes-de-revisión);
 no se cambia `FROM` ni se presenta una inspección local como nueva verificación
 criptográfica del registro.

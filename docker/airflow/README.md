@@ -206,9 +206,9 @@ completo con sus Excel existentes: no se sustituye por esta selección.
 El lanzador `/opt/pipeline-python` aplica umask 0022 **solo a sus procesos** y
 ejecuta `/opt/pipeline-venv/bin/python`. La finalización pendiente reconoce
 estrictamente la raíz 0755; heredar umask 0002 al crear esa raíz puede producir
-0775 y bloquear su recuperación. En la futura integración, el subproceso CLI
-debe invocarse mediante este lanzador, sin cambiar la umask global de Airflow.
-Ese adaptador y la cancelación de subprocesos siguen pendientes.
+0775 y bloquear su recuperación. En la integración vigente, el subproceso CLI
+se invoca mediante este lanzador, sin cambiar la umask global de Airflow.
+El adaptador ya está implementado; las pruebas posteriores de cancelación y sus límites se documentan en [Validación de Airflow](../../docs/validacion_airflow.md).
 
 Guardar resultados y medir al terminar, sin limpieza:
 

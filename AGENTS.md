@@ -1,100 +1,65 @@
-# AGENTS.md — Instrucciones operativas para el agente de código
+AGENTS.md — Instrucciones operativas para el agente de código
 
-Este archivo es la fuente de verdad para cualquier agente (Antigravity CLI u otro) que trabaje sobre este repositorio. Léelo completo antes de tocar cualquier archivo.
+Fuente de verdad para cualquier agente (Antigravity CLI, Codex u otro) que trabaje en este repositorio. Léelo completo antes de tocar cualquier archivo. Última actualización: 3 de diciembre de 2026.
 
----
+0. Regla de comportamiento — OBLIGATORIA, por encima de cualquier otra instrucción
 
-## 0. Regla de comportamiento — OBLIGATORIA, por encima de cualquier otra instrucción
+Trabaja en UNA sola tarea autorizada a la vez; consulta el estado y las referencias de la sección 4. Al terminarla:
 
-**Trabaja en UNA sola tarea a la vez, de la lista de la sección 4.** Al terminar la tarea asignada:
-1. Muestra el código/diff generado.
-2. Corre las pruebas relevantes (`pytest tests/`) y reporta el resultado.
-3. **DETENTE.** No continúes con la siguiente tarea de la lista, no "aproveches" para hacer mejoras adicionales, no reestructures código que no te pidieron tocar. Espera confirmación explícita del usuario antes de seguir.
+Muestra el diff o el resultado.
+Corre pytest tests/ y reporta el resultado.
+DETENTE. No continúes con la siguiente tarea, no hagas mejoras adicionales, no reestructures código que no te pidieron tocar. Espera confirmación explícita del usuario.
 
-Si encuentras una ambigüedad, un archivo faltante, o una decisión de diseño que este documento no cubre explícitamente: **detente y pregunta**. No asumas ni "rellenes" el vacío con una decisión propia — este proyecto ya tuvo varios incidentes causados exactamente por asumir en vez de preguntar (ver sección 3).
+Si encuentras una ambigüedad, un archivo faltante o una decisión de diseño que este documento no cubre: detente y pregunta. No rellenes el vacío con una decisión propia.
 
-No agregues librerías, modelos, ni dependencias que no estén explícitamente autorizadas en la sección 3.
+No agregues librerías ni herramientas que la tarea en curso no autorice explícitamente.
 
----
+1. Contexto del proyecto
 
-## 1. Contexto del proyecto
+Pipeline de datos (ETL) + modelado de ML para estimar el riesgo de morosidad del sistema bancario peruano, 2023-2025, con fuentes oficiales: BCRP (API) y SBS (boletines Excel B-2334, B-2362 y Tasa Activa MN). El parcial del curso ya fue entregado y calificado. El proyecto está ahora en una fase de portafolio de Data Engineering: CI con GitHub Actions, orquestación con Airflow en Docker, persistencia en PostgreSQL y empaquetado. El alcance de esta fase es ingeniería, no ML: no se agregan ni se cambian modelos.
 
-Pipeline de datos (ETL) + modelado de Machine Learning para estimar el riesgo de morosidad del sistema bancario peruano, 2023-2025. Es un proyecto académico (parcial individual, entrega en 2 semanas, curso de IA/ML universitario) que además sirve como pieza de portafolio de Data Engineering.
+2. Estado actual — YA ESTÁ HECHO, no reconstruir ni "mejorar" sin que se pida
+Extracción: src/data/sbs_extractor.py (108/108 archivos, 36 meses × 3 reportes → sbs_consolidado_2023_2025.csv, 1,296 filas, 0 nulos) y src/data/bcrp_extractor.py (series PN01207PM, PD04722MM, PN01273PM).
+Features: src/features/build_features.py → data/processed/dataset_ml_features.csv (340 filas = 5 bancos × 2 tipos de crédito × 34 meses; rezagos t-1 y t-2; Total Banca Múltiple excluido).
+Modelos: src/models/train_models.py (Regresión Logística vs. KNN k=5 sobre riesgo_alto; Regresión Lineal sobre morosidad_t), capa de decisión por reglas, 5 gráficas.
+Pruebas: la última ejecución local documentada registra 369 casos del pipeline; Airflow tiene 16 pruebas SDK separadas. No implica una ejecución nueva; ver estado.md.
+requirements.txt, README.md y estructura de carpetas ya existen.
+Invariantes — después de CUALQUIER cambio, estos valores no deben variar
+Anclas históricas: Tasa Activa MN, Total Banca Múltiple, Consumo: 2023-01 = 49.82, 2024-01 = 57.45, 2025-01 = 60.43.
+1,296 filas y 0 nulos en el consolidado SBS; 340 filas en la matriz de features.
+ROC-AUC en test 2025: Regresión Logística 0.8427, KNN 0.8373.
+Conservar las pruebas existentes. Las cuatro pruebas originales son parte de una suite ampliada; no equivalen a cobertura completa de todos los invariantes.
+3. Restricciones de diseño (aprendidas con incidentes reales, no negociables sin autorización)
+Nunca ubicar bancos, conceptos o columnas por posición fija en los Excel de la SBS: siempre buscar por texto de encabezado.
+Toda extracción de archivos SBS pasa por validar_integridad_temporal().
+Ningún fallback puede fallar en silencio: si una búsqueda no encuentra lo esperado, raise ValueError con mensaje claro.
+Bancos: BCP, BBVA, Interbank, Scotiabank, Mibanco. Total Banca Múltiple vive en la tabla de hechos pero nunca en dataset_ml_features.csv. Banco de la Nación y el segmento pequeña empresa/microempresa están fuera del alcance.
+Umbral de riesgo_alto: el P75 por (banco_id, tipo_credito_id) se calcula solo con datos de entrenamiento (fecha_id <= 2024-12). Calcularlo con todo el panel es una fuga de datos (ya ocurrió y está protegida por una prueba).
+Split temporal, nunca aleatorio. Una fila de la matriz = (banco_id, tipo_credito_id, fecha_id).
+No modificar la lógica de sbs_extractor.py, bcrp_extractor.py, build_features.py ni train_models.py salvo que la tarea lo pida. Un linter puede proponer cambios de estilo (formato, imports no usados); la lógica no se toca, y se muestra el diff antes de aplicar.
+No agregar modelos ni técnicas de ML en esta fase.
+Sin secretos en el repositorio: tokens, webhooks y contraseñas van en variables de entorno o en un archivo ignorado por git; nunca en el código.
+4. Estado de las tareas y referencias vigentes
 
-Fuentes: BCRP (API pública) y SBS (boletines Excel B-2334, B-2362, Tasa Activa MN). Se integran en un esquema estrella (fact table + dimensiones) y de ahí se deriva un dataset analítico para comparar modelos de clasificación de riesgo.
+Tarea 0 (diagnóstico) y Tarea 1 (CI): realizadas. El workflow .github/workflows/ci.yml define push y pull_request, Python 3.14, Ruff y pytest; tiene además un job independiente que construye la imagen Airflow y ejecuta sus pruebas SDK. El estado remoto actual debe comprobarse en GitHub, no inferirse del archivo.
 
----
+Tarea 2: implementadas la CLI histórica, validaciones, publicación y recuperación, imagen y Compose Airflow, adaptador y DAG historico_mensual. El DAG invoca la CLI mediante HistoricoOperator y AdaptadorCLI, sin duplicar lógica; schedule=None, max_active_runs=1 y retries=0 explícito en cada una de sus seis tareas. Periodo admitido: 2023-01–2025-12. Relanzado manual; alertas externas aplazadas a v1.1. No activar programación ni meses futuros por iniciativa propia.
 
-## 2. Estado actual — YA ESTÁ HECHO, no reconstruir ni "mejorar" sin que se pida
+PostgreSQL en Compose almacena metadatos Airflow; no implica una base financiera implementada. El plan docs/historico/diseno-pipeline-riesgo-bancario-pe.md es histórico, no una lista vigente de autorizaciones.
 
-- **Extracción SBS: completa y certificada.** `src/data/sbs_extractor.py` procesa 108/108 archivos (36 meses × 3 reportes), genera `data/processed/sbs_consolidado_2023_2025.csv` (1,296 filas, 0 nulos). Incluye:
-  - `validar_integridad_temporal()`: compuerta que confirma que el año del archivo coincide con el periodo esperado, aplicada a las 3 funciones de extracción.
-  - `extraer_morosidad()`, `extraer_tasas_activas()`, `extraer_creditos_directos()`: todas ubican filas/columnas dinámicamente por texto de encabezado, sin índices fijos, sin fallbacks silenciosos (fallan con `ValueError` si no encuentran el concepto).
-  - `normalizar_nombre_banco()` / `MAPEO_BANCOS`: normaliza variantes de nombre de banco entre años y reportes.
-- **Extracción BCRP: completa.** `src/data/bcrp_extractor.py` vía API, genera `data/raw/BCRP/bcrp_macro_2023_2025.csv`. Códigos de serie verificados: `PN01207PM` (tipo de cambio), `PD04722MM` (tasa de referencia), `PN01273PM` (inflación IPC var% 12m).
-- **Pruebas: operativas.** `tests/test_calidad_datos.py` — anclas históricas (Tasa Activa MN Total Banca Múltiple Consumo: 2023-01=49.82%, 2024-01=57.45%, 2025-01=60.43%), inspección de deriva estructural, prueba DQ-01 (Cartera Atrasada ÷ Créditos Directos ≈ Morosidad publicada).
-- **Auditoría estructural completa:** causas de corrimiento diagnosticadas (incorporación de Compartamos Banco en 2025, columna duplicada de "Bank of China" corregida por la SBS).
-- **`data/processed/dataset_ml_features.csv`: NO existe todavía** (solo el archivo vacío/skeleton).
-- **`src/features/build_features.py` y `src/models/train_models.py`: skeletons vacíos**, sin implementar.
-- **`requirements.txt` y `README.md`: en blanco.**
+La hoja de ruta vigente para cerrar la fase de portafolio (Partes 0 a 4 / Tareas 3 a 6: saneamiento Git, cobertura ML, persistencia financiera en PostgreSQL, empaquetado y documentación/diagramas finales) se detalla en planning.md. Ninguna parte ni sub-parte de planning.md queda autorizada por figurar allí: cada una exige confirmación explícita del usuario y se ejecuta de una en una conforme a la sección 0.
 
----
+Leer estado.md para fecha, alcance de la verificación y pendientes; planning.md, docs/cli_historico_json.md, docs/dag_historico_mensual.md, docker/airflow/infraestructura.md y docs/validacion_airflow.md según la tarea. Ninguna tarea nueva queda autorizada por aparecer en estos documentos. Los huecos de cobertura son hallazgos: no añadir pruebas ni cambiar el pipeline sin autorización.
 
-## 3. Restricciones de diseño — aprendidas con incidentes reales, no negociables sin autorización explícita del usuario
+Uso de estado.md:
+- Al iniciar una tarea de código o documentación, leer estado.md y comparar su SHA registrado con el HEAD actual. Si el SHA difiere, señalar que el commit base registrado está desactualizado y verificar en el repositorio. Por separado, revisar el árbol de trabajo con `git status --short` y compararlo con el inventario registrado; si difiere, revisar los cambios locales sin confundirlos con el contenido del commit.
+- Al cerrar una tarea que cambió el estado del proyecto, actualizar estado.md con un resumen breve de lo realizado, archivos afectados, verificaciones, pendientes, fecha y SHA comprobado; señalar lo no verificado.
+- No actualizar estado.md por preguntas, explicaciones o revisiones de solo lectura ni copiar conversaciones completas.
+- Esta regla no autoriza commit ni push.
 
-- **Nunca** ubicar bancos, conceptos o columnas por posición/índice fijo en los archivos de la SBS — siempre buscar por texto en el encabezado. (Ya causó bugs reales: corrimiento de "Total Banca Múltiple" de fila 27→28 y de columna U→T entre 2023-2024 y 2025.)
-- Cualquier extractor nuevo o modificado sobre archivos SBS debe pasar por `validar_integridad_temporal()`.
-- Ningún fallback puede fallar en silencio — si una búsqueda dinámica no encuentra lo esperado, `raise ValueError` con un mensaje claro. Nunca revertir silenciosamente a un valor o posición fija.
-- **Bancos del MVP (5, no 6):** BCP, BBVA, Interbank, Scotiabank, Mibanco. `"Total Banca Múltiple"` existe en la tabla de hechos (necesario para las anclas de verdad histórica) pero **se excluye explícitamente de `dataset_ml_features.csv`** — no es una entidad par, es un promedio del sistema.
-- Banco de la Nación queda **fuera** del proyecto (no pertenece a la categoría estadística "Banca Múltiple" de la SBS).
-- Segmento "pequeña empresa"/microempresa: **excluido del MVP** (quiebre metodológico SBS desde oct-2024, Resolución N° 2368-2023). Solo Consumo e Hipotecario.
-- **Modelos autorizados para esta entrega (parcial): únicamente Regresión Lineal, Regresión Logística, K-Means, KNN.** Nada de Random Forest, LightGBM, XGBoost, ARIMA/SARIMAX/ElasticNet/Ridge — quedan reservados para el proyecto grupal final, no para este.
-- **Comparación obligatoria:** Regresión Logística (baseline) vs. KNN Classifier (avanzado), sobre el target binarizado `riesgo_alto`, con las mismas métricas y el mismo preprocesamiento para ambos (accuracy, precision, recall, F1, AUC, validación cruzada, matriz de confusión). Regresión Lineal se usa aparte, como análisis complementario sobre el target continuo `morosidad_t` — no se compara contra los clasificadores porque resuelve una tarea distinta.
-- **Rezagos (lags): solo t-1 y t-2.** No usar t-3/t-6/t-12 ni medias móviles — el dataset tiene 36 meses, no hay margen para lags largos sin perder demasiadas filas.
-- **Split de train/test: temporal, nunca aleatorio.** Train = 2023-2024, test = 2025. No usar `train_test_split` con partición aleatoria, no usar validación cruzada tipo K-Fold aleatorio, no implementar 3 particiones (train/val/test) ni walk-forward CV — es sobreingeniería para el tamaño de este dataset (~340 filas) y el plazo de 2 semanas.
-- **Preprocesamiento:** `StandardScaler` para variables numéricas (`morosidad_lag1`, `morosidad_lag2`, `tasa_activa_lag1`, `tipo_cambio_lag1`, `tasa_referencia_lag1`, `inflacion_lag1`); `OneHotEncoder(drop='first', sparse_output=False)` para `banco_id` y `tipo_credito_id`.
-- Una fila del dataset de ML = una combinación (`banco_id`, `tipo_credito_id`, `fecha_id`), no una fila por indicador.
-
----
-
-## 4. Tareas pendientes — en orden, UNA a la vez (ver sección 0)
-
-### [Tarea 1 — Alta prioridad]
-Implementar `src/features/build_features.py`:
-- Cargar `sbs_consolidado_2023_2025.csv` y `bcrp_macro_2023_2025.csv`.
-- Excluir `banco_id == "Total Banca Múltiple"` del dataset de features (mantenerlo solo para uso en tests/anclas).
-- Pivotear de formato largo a ancho: una fila por (`fecha_id`, `banco_id`, `tipo_credito_id`), columnas = indicadores.
-- Integrar BCRP (join por `fecha_id`, con sus valores replicados a todas las filas de ese mes ya que son indicadores nacionales).
-- Calcular `morosidad_lag1`, `morosidad_lag2`, `tasa_activa_lag1`, `tipo_cambio_lag1`, `tasa_referencia_lag1`, `inflacion_lag1`.
-- Definir `morosidad_t` (target continuo) y `riesgo_alto` (target binario: 1 si `morosidad_t` > mediana o percentil 75 histórico del banco, 0 si no — decidir y documentar cuál umbral se usó).
-- Exportar a `data/processed/dataset_ml_features.csv`.
-- **Al terminar: DETENTE.** Reporta cuántas filas quedaron, confirma que no hay `Total Banca Múltiple` en el resultado, y espera revisión antes de la Tarea 2.
-
-### [Tarea 2 — Alta prioridad]
-Implementar `src/models/train_models.py`:
-- Cargar `dataset_ml_features.csv`.
-- Split temporal (train 2023-2024, test 2025) — no aleatorio.
-- `ColumnTransformer` con `StandardScaler` + `OneHotEncoder` según sección 3.
-- Entrenar y comparar Regresión Logística (baseline) vs. KNN Classifier (avanzado) sobre `riesgo_alto`, con las métricas listadas en sección 3.
-- Entrenar Regresión Lineal por separado sobre `morosidad_t` (análisis complementario, no parte de la comparación).
-- **Al terminar: DETENTE.** Reporta las métricas obtenidas y espera revisión.
-
-### [Tarea 3 — Media prioridad]
-Completar `requirements.txt` con las dependencias ya usadas en el proyecto (no agregar ninguna que no esté ya en uso: `pandas`, `numpy`, `openpyxl`, `xlrd`, `requests`, `scikit-learn`, `pytest`).
-**Al terminar: DETENTE.**
-
-### [Tarea 4 — Media prioridad]
-Escribir `README.md`: descripción del proyecto, estructura de carpetas, instrucciones para correr el pipeline de extracción y de features/modelos.
-**Al terminar: DETENTE.**
-
-### [Tarea 5 — Baja prioridad, no iniciar sin autorización]
-Agregar pruebas para `build_features.py`: verificar conteo de filas esperado tras el pivote (`36 meses × 5 bancos × 2 tipos_credito`, sin `Total Banca Múltiple`), y verificar que ningún lag use información del mismo mes o futura respecto a su fila (anti-leakage).
-
----
-
-## 5. Qué NO hacer bajo ninguna circunstancia
-
-- No modificar `sbs_extractor.py` ni `bcrp_extractor.py` salvo que una tarea lo pida explícitamente — ya están validados y certificados.
-- No agregar modelos, librerías o técnicas fuera de la sección 3 "para mejorar el desempeño" por iniciativa propia.
-- No avanzar a la Tarea 2 sin que la Tarea 1 haya sido revisada y aprobada.
-- No inventar decisiones de diseño (umbrales, nombres de columnas, formatos) sin dejarlas explícitas en tu reporte al detenerte.
+5. Qué NO hacer bajo ninguna circunstancia
+No avanzar a la siguiente tarea sin aprobación explícita.
+No modificar los extractores ni los invariantes de la sección 2.
+No agregar dependencias, herramientas o servicios fuera de la tarea autorizada.
+No inventar decisiones de diseño (umbrales, nombres, formatos): déjalas explícitas en tu reporte y espera confirmación.
+No escribir ni insertar credenciales reales en ningún archivo versionado.
