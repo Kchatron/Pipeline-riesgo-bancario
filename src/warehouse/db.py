@@ -50,9 +50,9 @@ def inicializar_esquema(conn: psycopg.Connection) -> tuple[str, ...]:
     with conn.transaction():
         with conn.cursor() as cur:
             cur.execute(ddl)
-    estado = verificar_esquema(conn)
-    if not estado["completo"]:
-        raise ValueError(f"Esquema incompleto tras inicialización: {estado}")
+        estado = verificar_esquema(conn)
+        if not estado["completo"]:
+            raise ValueError(f"Esquema incompleto tras inicialización: {estado}")
     return TABLAS_ESQUEMA
 
 
