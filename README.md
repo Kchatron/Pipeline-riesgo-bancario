@@ -56,8 +56,8 @@ Integra indicadores macroeconómicos provistos por el **Banco Central de Reserva
 ├── tests/
 │   ├── test_calidad_datos.py                # Pruebas automatizadas de calidad (DQ) y anclas históricas
 │   └── test_features.py                     # Validación de anti-leakage y cálculo de umbral en Train
-├── diseno-pipeline-riesgo-bancario-pe.md    # Especificación de arquitectura y modelo de datos
-├── requirements.txt                         # Dependencias exactas del proyecto
+├── docs/historico/diseno-pipeline-riesgo-bancario-pe.md    # Especificación de arquitectura y modelo de datos
+├── requirements.txt                         # Dependencias con cotas mínimas del pipeline
 └── README.md                                # Documentación principal
 ```
 

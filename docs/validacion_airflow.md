@@ -7,7 +7,7 @@
 
 | Job | Comprobaciones |
 |---|---|
-| `lint-and-test` | Python 3.14, `requirements.txt`, Ruff 0.17.1 sobre `src/`, `tests/`, `dags/`, `tests_airflow/` y `docker/airflow/`; `pytest tests/` del pipeline. |
+| `lint-and-test` | Python 3.14, `docker/airflow/pipeline.lock` (`--require-hashes --only-binary=:all:`), Ruff 0.17.1 sobre `src/`, `tests/`, `dags/`, `tests_airflow/` y `docker/airflow/`; `pytest tests/` del pipeline. |
 | `airflow-image-and-tests` | Build Linux amd64 sin caché de instrucciones y ejecución de las 16 pruebas `tests_airflow` dentro de la imagen obtenida. |
 
 GitHub proporciona una [VM nueva por job](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
@@ -69,7 +69,7 @@ Los 30 minutos son un presupuesto inicial para CI, no una garantía derivada de
 este build local. Falta medir un runner remoto sin la base disponible, su pico
 de RAM y su consumo máximo de disco durante la construcción.
 
-La verificación remota de esta rama queda pendiente hasta ejecutar Actions.
+La indicación de verificación remota pendiente corresponde a aquella revisión local. El estado actual de Actions debe comprobarse directamente en GitHub Actions.
 Se conserva la [limitación histórica de inspección remota del digest](../docker/airflow/README.md#resultado-de-los-ajustes-de-revisión);
 no se cambia `FROM` ni se presenta una inspección local como nueva verificación
 criptográfica del registro.

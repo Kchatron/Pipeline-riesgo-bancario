@@ -124,7 +124,6 @@ construye el Dockerfile y prueba exclusivamente el código incorporado; el job
 No se instala Airflow en el venv del pipeline ni se ejecuta Compose en CI.
 
 Las ejecuciones integradas y cancelaciones ya comprobadas son pruebas manuales
-locales. Su resumen, límites y concurrencia operativa pendiente se encuentran en
-[Validación de Airflow](validacion_airflow.md). El nuevo job debe confirmarse en
-GitHub después de subir esta rama: estas comprobaciones locales no son un
-resultado remoto de Actions ni equivalen a ejecutar DagRuns en CI.
+locales. Su resumen, límites y prueba de concurrencia operativa se encuentran en
+[Validación de Airflow](validacion_airflow.md). Los resultados históricos no
+certifican el estado remoto actual de Actions, que debe comprobarse directamente en GitHub.
