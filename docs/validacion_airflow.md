@@ -7,7 +7,7 @@
 
 | Job | Comprobaciones |
 |---|---|
-| `lint-and-test` | Python 3.14, `requirements.txt`, Ruff 0.17.1 sobre `src/`, `tests/`, `dags/`, `tests_airflow/` y `docker/airflow/`; `pytest tests/` del pipeline. |
+| `lint-and-test` | Python 3.14, `docker/airflow/pipeline.lock` (`--require-hashes --only-binary=:all:`), Ruff 0.17.1 sobre `src/`, `tests/`, `dags/`, `tests_airflow/` y `docker/airflow/`; `pytest tests/` del pipeline. |
 | `airflow-image-and-tests` | Build Linux amd64 sin caché de instrucciones y ejecución de las 16 pruebas `tests_airflow` dentro de la imagen obtenida. |
 
 GitHub proporciona una [VM nueva por job](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
