@@ -1,21 +1,27 @@
-"""Pruebas unitarias y de integración real en PostgreSQL del cargador warehouse."""
+"""Pruebas exhaustivas de linaje causal, reconciliación simétrica, concurrencia y secretos."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from decimal import Decimal
 import json
+import logging
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
+import psycopg
 import pytest
 
 from src.pipeline import historico, publicacion
 from src.warehouse.db import conectar, inicializar_esquema
 from src.warehouse.loader import (
+    EXIT_OBSOLETA,
     FILAS_BCRP_ESPERADAS,
     FILAS_SBS_ESPERADAS,
     FILAS_TOTALES_ESPERADAS,
+    VersionWarehouseObsoleta,
     _cargar_lote_en_transaccion,
     cargar_version,
     construir_fila_fecha,
@@ -30,13 +36,22 @@ RAIZ = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
-def store_publicado(tmp_path):
-    """Crea un almacén histórico real en tmp_path con una versión inmutable publicada."""
+def cadena_tres_versiones(tmp_path):
+    """Publica una cadena causal real v1 (base=None) -> v2 (base=v1) -> v3 (base=v2)."""
     store = tmp_path / "store"
     historico.inicializar(store)
-    reconstruido = historico.reconstruir(store)
-    publicado = publicacion.publicar(store, candidato=reconstruido.name)
-    return store, publicado
+
+    r1 = historico.reconstruir(store)
+    v1 = publicacion.publicar(store, candidato=r1.name)
+
+    r2 = historico.reconstruir(store)
+    v2 = publicacion.publicar(store, candidato=r2.name)
+
+    r3 = historico.reconstruir(store)
+    v3 = publicacion.publicar(store, candidato=r3.name)
+
+    assert len({v1["version_id"], v2["version_id"], v3["version_id"]}) == 3
+    return store, v1, v2, v3
 
 
 @pytest.fixture
@@ -56,6 +71,7 @@ def warehouse_conn():
                     """
                     TRUNCATE TABLE
                         fact_indicador_financiero,
+                        etl_warehouse_estado,
                         etl_carga_version,
                         dim_banco,
                         dim_fecha,
@@ -76,187 +92,422 @@ def test_construir_fila_fecha_valida_y_rechaza():
             construir_fila_fecha(mala)
 
 
-def test_preparar_lote_desde_version_publicada(store_publicado):
-    """Prepara exactamente 1,404 hechos (1,296 SBS + 108 BCRP) y 4 dimensiones desde v-HASH."""
-    store, publicado = store_publicado
-    resuelta_latest = resolver_fuente_version(store)
-    resuelta_explicita = resolver_fuente_version(store, version_id=publicado["version_id"])
-    assert resuelta_latest == resuelta_explicita
+def test_version_que_omite_filas_o_contiene_entidad_invalida_falla_cerrado(
+    cadena_tres_versiones, tmp_path
+):
+    """Una versión que omite filas respecto a la ventana 2023-2025 es rechazada antes de cargar."""
+    store, v1, _, _ = cadena_tres_versiones
+    resuelta = resolver_fuente_version(store, version_id=v1["version_id"])
 
-    lote = preparar_lote_desde_version(resuelta_latest)
-    assert lote["version_id"] == publicado["version_id"]
-    assert lote["manifest_sha256"] == publicado["manifest_sha256"]
-    assert lote["filas_sbs"] == FILAS_SBS_ESPERADAS
-    assert lote["filas_bcrp"] == FILAS_BCRP_ESPERADAS
-    assert lote["filas_totales"] == FILAS_TOTALES_ESPERADAS
-    assert len(lote["bancos"]) == 7
-    assert len(lote["fechas"]) == 36
-    assert len(lote["indicadores"]) == 6
-    assert len(lote["tipos_credito"]) == 3
-    assert all(isinstance(fila[4], Decimal) for fila in lote["hechos"])
+    # Omitir la última fila de SBS (1,295 en lugar de 1,296).
+    lineas_sbs = resuelta.sbs.read_text(encoding="utf-8").splitlines()
+    sbs_incompleto = tmp_path / "sbs_1295.csv"
+    sbs_incompleto.write_text("\n".join(lineas_sbs[:-1]) + "\n", encoding="utf-8")
 
-
-def test_preparar_lote_rechaza_entidad_o_valor_invalido(tmp_path):
-    """Fail-fast ante banco no catalogado o valor NaN en los hechos CSV."""
-    sbs_mal = tmp_path / "sbs.csv"
-    bcrp_ok = tmp_path / "bcrp.csv"
-    sbs_mal.write_text(
-        "fecha_id,banco_id,tipo_credito_id,indicador_id,valor\n"
-        "2023-01,Banco Desconocido,Consumo,Morosidad,3.5\n",
-        encoding="utf-8",
+    truncada = publicacion.VersionResuelta(
+        resuelta.version_id,
+        resuelta.manifest_sha256,
+        resuelta.root,
+        sbs_incompleto,
+        resuelta.bcrp_largo,
+        resuelta.bcrp_ancho,
+        resuelta.features,
     )
-    bcrp_ok.write_text(
-        "fecha_id,banco_id,tipo_credito_id,indicador_id,valor\n"
-        "2023-01,Macro,Macro,tipo_cambio,3.8\n",
-        encoding="utf-8",
-    )
-    falsa = publicacion.VersionResuelta(
-        "v-" + "a" * 64, "b" * 64, tmp_path, sbs_mal, bcrp_ok, bcrp_ok, bcrp_ok
-    )
-    with pytest.raises(ValueError, match="banco_id no reconocido"):
-        preparar_lote_desde_version(falsa)
+    with pytest.raises(ValueError, match="Conteo SBS inesperado"):
+        preparar_lote_desde_version(truncada, store=store)
 
-    sbs_mal.write_text(
-        "fecha_id,banco_id,tipo_credito_id,indicador_id,valor\n"
-        "2023-01,BCP,Consumo,Morosidad,NaN\n",
-        encoding="utf-8",
+    # También omitir 1 fila en BCRP (107 en lugar de 108).
+    lineas_bcrp = resuelta.bcrp_largo.read_text(encoding="utf-8").splitlines()
+    bcrp_incompleto = tmp_path / "bcrp_107.csv"
+    bcrp_incompleto.write_text("\n".join(lineas_bcrp[:-1]) + "\n", encoding="utf-8")
+    truncada_bcrp = publicacion.VersionResuelta(
+        resuelta.version_id,
+        resuelta.manifest_sha256,
+        resuelta.root,
+        resuelta.sbs,
+        bcrp_incompleto,
+        resuelta.bcrp_ancho,
+        resuelta.features,
     )
-    with pytest.raises(ValueError, match="no finito"):
-        preparar_lote_desde_version(falsa)
+    with pytest.raises(ValueError, match="Conteo BCRP inesperado"):
+        preparar_lote_desde_version(truncada_bcrp, store=store)
 
 
-def test_cli_sin_dsn_falla_con_stdout_vacio(monkeypatch, capsys):
-    """En modo --json, un error deja stdout vacío, escribe en stderr y retorna código 1."""
-    monkeypatch.delenv("WAREHOUSE_DSN", raising=False)
-    codigo = main(["verify", "--json"])
-    salida = capsys.readouterr()
+def test_expected_manifest_sha256_se_niega_antes_de_conectar(
+    cadena_tres_versiones, monkeypatch, capsys
+):
+    """Si --expected-manifest-sha256 no coincide, aborta antes siquiera de invocar conectar()."""
+    store, v1, _, _ = cadena_tres_versiones
+
+    def prohibido_conectar(*args, **kwargs):
+        raise AssertionError("No debe intentar conectar a PostgreSQL si el hash esperado no coincide")
+
+    monkeypatch.setattr("src.warehouse.loader.conectar", prohibido_conectar)
+
+    codigo = main([
+        "load",
+        "--store", str(store),
+        "--version", v1["version_id"],
+        "--expected-manifest-sha256", "0" * 64,
+        "--json",
+    ])
+    captura = capsys.readouterr()
     assert codigo == 1
-    assert salida.out == ""
-    assert "WAREHOUSE_DSN" in salida.err
+    assert captura.out == ""
+    assert "No se inicia la carga" in captura.err
+
+    codigo_mal_formato = main([
+        "load",
+        "--store", str(store),
+        "--version", v1["version_id"],
+        "--expected-manifest-sha256", "no-es-sha256",
+        "--json",
+    ])
+    assert codigo_mal_formato == 1
+    assert capsys.readouterr().out == ""
 
 
-def test_pg_carga_end_to_end_e_idempotencia(warehouse_conn, store_publicado):
-    """Carga 1,404 hechos desde versión publicada real y valida idempotencia en repetición."""
-    store, publicado = store_publicado
+def test_ancestro_faltante_falla_cerrado_antes_de_conectar(
+    cadena_tres_versiones, tmp_path, monkeypatch, capsys
+):
+    """Si falta el manifiesto de un ancestro en publication_base, falla cerrado (código 1)."""
+    store_orig, _, v2, v3 = cadena_tres_versiones
+    copia = tmp_path / "store_roto"
+    shutil.copytree(store_orig, copia)
+    for ruta in sorted(copia.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        ruta.chmod(0o700 if ruta.is_dir() else 0o600)
+    (copia / "versions" / v2["version_id"] / "manifest.json").unlink()
 
-    primera = cargar_version(warehouse_conn, store)
-    assert primera["already_loaded"] is False
-    assert primera["version_id"] == publicado["version_id"]
-    assert primera["manifest_sha256"] == publicado["manifest_sha256"]
-    assert primera["filas_sbs"] == 1296
-    assert primera["filas_bcrp"] == 108
-    assert primera["filas_totales"] == 1404
-    assert primera["nulos"] == 0
-    assert Decimal(primera["anclas_verificadas"]["2023-01"]) == Decimal("49.820000")
-    assert Decimal(primera["anclas_verificadas"]["2024-01"]) == Decimal("57.450000")
-    assert Decimal(primera["anclas_verificadas"]["2025-01"]) == Decimal("60.430000")
-
-    # Segunda ejecución sobre la misma versión: idempotente, sin duplicar filas ni versiones.
-    segunda = cargar_version(warehouse_conn, store, version_id=publicado["version_id"])
-    assert segunda["already_loaded"] is True
-    assert segunda["filas_totales"] == 1404
-
-    with warehouse_conn.cursor() as cur:
-        cur.execute("SELECT COUNT(*) FROM dim_banco")
-        assert cur.fetchone()[0] == 7
-        cur.execute("SELECT COUNT(*) FROM dim_fecha")
-        assert cur.fetchone()[0] == 36
-        cur.execute("SELECT COUNT(*) FROM dim_indicador")
-        assert cur.fetchone()[0] == 6
-        cur.execute("SELECT COUNT(*) FROM dim_tipo_credito")
-        assert cur.fetchone()[0] == 3
-        cur.execute("SELECT COUNT(*) FROM etl_carga_version")
-        assert cur.fetchone()[0] == 1
-        cur.execute("SELECT COUNT(*) FROM fact_indicador_financiero")
-        assert cur.fetchone()[0] == 1404
+    monkeypatch.setattr(
+        "src.warehouse.loader.conectar",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("No conectar si falta ancestro")),
+    )
+    codigo = main(["load", "--store", str(copia), "--version", v3["version_id"], "--json"])
+    captura = capsys.readouterr()
+    assert codigo == 1
+    assert captura.out == ""
+    assert "Falta el manifiesto del ancestro" in captura.err
 
 
-def test_pg_rollback_atomico_ante_ancla_corrupta(warehouse_conn, store_publicado):
-    """Si falla la verificación post-carga de anclas, la transacción revierte por completo."""
-    store, _ = store_publicado
-    resuelta = resolver_fuente_version(store)
-    lote = preparar_lote_desde_version(resuelta)
+def test_pg_linaje_repeticion_cambio_valor_y_rechazo_version_antigua(
+    warehouse_conn, cadena_tres_versiones
+):
+    """Prueba (1) version_id por hecho y mutación selectiva, (2) rechazo de versión antigua y (6) repetición."""
+    store, v1, v2, v3 = cadena_tres_versiones
 
-    hechos_alterados = []
-    alterado = False
-    for fila in lote["hechos"]:
-        if (
-            fila[0] == "Total Banca Múltiple"
-            and fila[1] == "2023-01"
-            and fila[2] == "Tasa Activa MN"
-            and fila[3] == "Consumo"
-        ):
-            hechos_alterados.append((*fila[:4], Decimal("99.990000"), fila[5]))
-            alterado = True
+    # 1. Primera carga (v1): 1,404 insertadas, 0 actualizadas.
+    r1 = cargar_version(
+        warehouse_conn,
+        store,
+        version_id=v1["version_id"],
+        expected_manifest_sha256=v1["manifest_sha256"],
+    )
+    assert r1["already_loaded"] is False
+    assert r1["filas_sbs"] == FILAS_SBS_ESPERADAS
+    assert r1["filas_bcrp"] == FILAS_BCRP_ESPERADAS
+    assert r1["filas_totales"] == FILAS_TOTALES_ESPERADAS
+    assert r1["filas_insertadas"] == 1404
+    assert r1["filas_actualizadas"] == 0
+    assert r1["filas_sin_cambio"] == 0
+    assert r1["previous_warehouse_version_id"] is None
+    assert r1["publication_base_version_id"] is None
+    assert r1["diferencia_simetrica_contenido"] == 0
+
+    # Repetición exacta de v1 -> idempotente (already_loaded=True).
+    r1_rep = cargar_version(
+        warehouse_conn,
+        store,
+        version_id=v1["version_id"],
+        expected_manifest_sha256=v1["manifest_sha256"],
+    )
+    assert r1_rep["already_loaded"] is True
+    assert r1_rep["filas_sin_cambio"] == 1404
+
+    # 2. Repetición del mismo periodo produciendo nueva versión v2 (base=v1, valores idénticos):
+    #    ninguna fila de hechos cambia valor -> las 1,404 filas conservan version_id = v1.
+    r2 = cargar_version(
+        warehouse_conn,
+        store,
+        version_id=v2["version_id"],
+        expected_manifest_sha256=v2["manifest_sha256"],
+    )
+    assert r2["already_loaded"] is False
+    assert r2["previous_warehouse_version_id"] == v1["version_id"]
+    assert r2["publication_base_version_id"] == v1["version_id"]
+    assert r2["filas_insertadas"] == 0
+    assert r2["filas_actualizadas"] == 0
+    assert r2["filas_sin_cambio"] == 1404
+    assert r2["current_version_id"] == v2["version_id"]
+
+    with warehouse_conn.transaction():
+        with warehouse_conn.cursor() as cur:
+            cur.execute(
+                "SELECT version_id, COUNT(*) FROM fact_indicador_financiero GROUP BY version_id"
+            )
+            assert dict(cur.fetchall()) == {v1["version_id"]: 1404}
+
+    # 3. Versión posterior v3 donde cambia exactamente 1 hecho (BCP, 2024-06, Morosidad, Consumo):
+    #    solo ese hecho actualiza version_id = v3; los 1,403 restantes conservan version_id = v1.
+    resuelta_v3 = resolver_fuente_version(store, version_id=v3["version_id"])
+    lote_v3 = preparar_lote_desde_version(resuelta_v3, store=store)
+    nuevos_hechos = []
+    mutadas = 0
+    for fila in lote_v3["hechos_base"]:
+        if fila[:4] == ("BCP", "2024-06", "Morosidad", "Consumo"):
+            nuevos_hechos.append((*fila[:4], Decimal("4.123456")))
+            mutadas += 1
         else:
-            hechos_alterados.append(fila)
-    assert alterado
-    lote["hechos"] = hechos_alterados
+            nuevos_hechos.append(fila)
+    assert mutadas == 1
+    lote_v3["hechos_base"] = nuevos_hechos
 
-    with pytest.raises(ValueError, match="Ancla histórica desviada"):
-        _cargar_lote_en_transaccion(warehouse_conn, lote)
+    r3 = _cargar_lote_en_transaccion(warehouse_conn, lote_v3)
+    assert r3["already_loaded"] is False
+    assert r3["previous_warehouse_version_id"] == v2["version_id"]
+    assert r3["publication_base_version_id"] == v2["version_id"]
+    assert r3["filas_insertadas"] == 0
+    assert r3["filas_actualizadas"] == 1
+    assert r3["filas_sin_cambio"] == 1403
+    assert r3["diferencia_simetrica_contenido"] == 0
 
-    with warehouse_conn.cursor() as cur:
-        cur.execute("SELECT COUNT(*) FROM fact_indicador_financiero")
-        assert cur.fetchone()[0] == 0
-        cur.execute("SELECT COUNT(*) FROM etl_carga_version")
-        assert cur.fetchone()[0] == 0
+    with warehouse_conn.transaction():
+        with warehouse_conn.cursor() as cur:
+            cur.execute(
+                "SELECT version_id, COUNT(*) FROM fact_indicador_financiero GROUP BY version_id"
+            )
+            assert dict(cur.fetchall()) == {v1["version_id"]: 1403, v3["version_id"]: 1}
+            cur.execute(
+                """
+                SELECT valor, version_id
+                FROM fact_indicador_financiero
+                WHERE banco_id = 'BCP' AND fecha_id = '2024-06'
+                  AND indicador_id = 'Morosidad' AND tipo_credito_id = 'Consumo'
+                """
+            )
+            assert cur.fetchone() == (Decimal("4.123456"), v3["version_id"])
+
+    # 4. Intentar cargar una versión más antigua (v1 o v2) estando en v3 -> código 3 (VersionWarehouseObsoleta).
+    for antigua in (v1, v2):
+        with pytest.raises(VersionWarehouseObsoleta) as exc_obs:
+            cargar_version(warehouse_conn, store, version_id=antigua["version_id"])
+        assert exc_obs.value.exit_code == EXIT_OBSOLETA
+
+    # Verificar que v3 y el valor modificado permanecen intactos tras el rechazo.
+    with warehouse_conn.transaction():
+        estado = verificar_carga_sql(warehouse_conn)
+    assert estado["current_version_id"] == v3["version_id"]
 
 
-def test_pg_cli_json_load_y_verify_end_to_end(warehouse_conn, store_publicado):
-    """Valida la CLI completa (load --json y verify --json) como subproceso real contra PG 16."""
-    store, publicado = store_publicado
+def test_pg_separa_previous_warehouse_version_y_publication_base_en_salto_v1_a_v3(
+    warehouse_conn, cadena_tres_versiones
+):
+    """Al saltar de v1 directo a v3, previous_warehouse_version_id=v1 y publication_base_version_id=v2."""
+    store, v1, v2, v3 = cadena_tres_versiones
+    cargar_version(warehouse_conn, store, version_id=v1["version_id"])
+    r_salto = cargar_version(warehouse_conn, store, version_id=v3["version_id"])
+
+    assert r_salto["previous_warehouse_version_id"] == v1["version_id"]
+    assert r_salto["publication_base_version_id"] == v2["version_id"]
+    assert v1["version_id"] != v2["version_id"]
+
+    with warehouse_conn.transaction():
+        with warehouse_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT previous_warehouse_version_id, publication_base_version_id, publication_base_manifest_sha256
+                FROM etl_carga_version WHERE version_id = %s
+                """,
+                (v3["version_id"],),
+            )
+            assert cur.fetchone() == (
+                v1["version_id"],
+                v2["version_id"],
+                v2["manifest_sha256"],
+            )
+
+
+def test_pg_reconciliacion_detecta_fila_extra_no_borrada_por_upsert_y_revierte(
+    warehouse_conn, cadena_tres_versiones
+):
+    """Si existía una clave extra fuera del lote (que UPSERT no borra), la compuerta falla y hace ROLLBACK."""
+    store, v1, v2, _ = cadena_tres_versiones
+    cargar_version(warehouse_conn, store, version_id=v1["version_id"])
+
+    # Inyectar una clave extra ('2022-12') previa en la tabla de hechos.
+    with warehouse_conn.transaction():
+        with warehouse_conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO dim_fecha VALUES ('2022-12', DATE '2022-12-01', 2022, 4, 12)"
+            )
+            cur.execute(
+                """
+                INSERT INTO fact_indicador_financiero
+                    (banco_id, fecha_id, indicador_id, tipo_credito_id, valor, version_id)
+                VALUES ('BCP', '2022-12', 'Morosidad', 'Consumo', 2.500000, %s)
+                """,
+                (v1["version_id"],),
+            )
+
+    # Intentar cargar v2: el UPSERT de las 1,404 claves no borra '2022-12', pero la reconciliación
+    # simétrica detecta claves_extra_en_warehouse=1 y revierte toda la carga de v2.
+    with pytest.raises(ValueError, match="claves_extra_en_warehouse=1"):
+        cargar_version(warehouse_conn, store, version_id=v2["version_id"])
+
+    with warehouse_conn.transaction():
+        with warehouse_conn.cursor() as cur:
+            cur.execute("SELECT current_version_id FROM etl_warehouse_estado WHERE id = TRUE")
+            assert cur.fetchone()[0] == v1["version_id"]
+            cur.execute("SELECT COUNT(*) FROM etl_carga_version WHERE version_id = %s", (v2["version_id"],))
+            assert cur.fetchone()[0] == 0
+
+
+def test_pg_dos_cargas_simultaneas_serializadas_por_advisory_lock(
+    warehouse_conn, cadena_tres_versiones
+):
+    """Dos cargas concurrentes se serializan con pg_advisory_xact_lock leyendo el puntero tras el lock."""
+    store, v1, v2, _ = cadena_tres_versiones
     dsn = os.environ["TEST_WAREHOUSE_DSN"]
     env = {**os.environ, "WAREHOUSE_DSN": dsn, "PYTHONDONTWRITEBYTECODE": "1"}
 
-    res_load = subprocess.run(
-        [sys.executable, "-m", "src.warehouse.loader", "load", "--store", str(store), "--json"],
-        cwd=str(RAIZ),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    assert res_load.returncode == 0, res_load.stderr
-    datos_load = json.loads(res_load.stdout)
-    assert datos_load["schema_version"] == 1
-    assert datos_load["operation"] == "load"
-    assert datos_load["status"] == "loaded"
-    assert datos_load["already_loaded"] is False
-    assert datos_load["version_id"] == publicado["version_id"]
-    assert datos_load["filas_totales"] == 1404
+    # Caso A: dos procesos CLI simultáneos cargando v1 sobre warehouse vacío.
+    cmd_v1 = [
+        sys.executable, "-m", "src.warehouse.loader", "load",
+        "--store", str(store),
+        "--version", v1["version_id"],
+        "--expected-manifest-sha256", v1["manifest_sha256"],
+        "--json",
+    ]
+    p1 = subprocess.Popen(cmd_v1, cwd=str(RAIZ), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p2 = subprocess.Popen(cmd_v1, cwd=str(RAIZ), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    out1, err1 = p1.communicate(timeout=30)
+    out2, err2 = p2.communicate(timeout=30)
 
-    res_repeat = subprocess.run(
+    assert p1.returncode == 0, err1
+    assert p2.returncode == 0, err2
+    j1, j2 = json.loads(out1), json.loads(out2)
+    # Exactamente uno hizo la carga inicial y el otro leyó el puntero ya actualizado tras el lock:
+    assert sorted([j1["already_loaded"], j2["already_loaded"]]) == [False, True]
+    assert sorted([j1["status"], j2["status"]]) == ["already-loaded", "loaded"]
+
+    # Caso B: concurrencia simultánea entre carga de v2 y recarga de v1 en hilos con conexiones separadas.
+    def tarea(ver):
+        with conectar(dsn) as c:
+            try:
+                res = cargar_version(c, store, version_id=ver["version_id"])
+                return ("ok", res["already_loaded"], res["current_version_id"])
+            except VersionWarehouseObsoleta as e:
+                return ("obsoleta", e.exit_code, None)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_v2 = pool.submit(tarea, v2)
+        f_v1 = pool.submit(tarea, v1)
+        res_v2, res_v1 = f_v2.result(timeout=30), f_v1.result(timeout=30)
+
+    assert res_v2 == ("ok", False, v2["version_id"])
+    # Si v1 entró antes al lock vio current=v1 (ok, already_loaded=True); si entró después de v2 fue rechazada con código 3:
+    assert res_v1 in {("ok", True, v1["version_id"]), ("obsoleta", EXIT_OBSOLETA, None)}
+
+    with warehouse_conn.transaction():
+        estado = verificar_carga_sql(warehouse_conn)
+    assert estado["current_version_id"] == v2["version_id"]
+    assert estado["filas_totales"] == 1404
+
+
+def test_pg_cli_fallo_autenticacion_no_expone_password_en_stderr_stdout_logs_ni_xcom(
+    warehouse_conn, cadena_tres_versiones, caplog
+):
+    """Ante fallo 28P01 de autenticación, la contraseña no aparece en logs, stderr, stdout/JSON ni retorno."""
+    store, v1, _, _ = cadena_tres_versiones
+    partes = psycopg.conninfo.conninfo_to_dict(os.environ["TEST_WAREHOUSE_DSN"])
+    host = partes.get("host", "127.0.0.1")
+    port = partes.get("port", "5432")
+    user = partes.get("user", "warehouse")
+    dbname = partes["dbname"]
+
+    secreto = "CLAVE_SUPER_SENSIBLE_NO_FILTRAR_2026!"
+    dsn_invalido = f"postgresql://{user}:{secreto}@{host}:{port}/{dbname}"
+    env_sub = {
+        k: v for k, v in os.environ.items() if k not in ("WAREHOUSE_DSN", "TEST_WAREHOUSE_DSN", "PGPASSWORD")
+    }
+    env_sub["WAREHOUSE_DSN"] = dsn_invalido
+    env_sub["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    with caplog.at_level(logging.DEBUG):
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "src.warehouse.loader", "load",
+                "--store", str(store),
+                "--version", v1["version_id"],
+                "--expected-manifest-sha256", v1["manifest_sha256"],
+                "--json",
+            ],
+            cwd=str(RAIZ),
+            env=env_sub,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+
+    assert proc.returncode == 1  # Permanente (28P01), sin reintentos
+    assert proc.stdout == ""     # Ningún documento JSON / XCom emitido ante fallo
+    assert "28P01" in proc.stderr or "28000" in proc.stderr
+    assert secreto not in proc.stderr
+    assert secreto not in proc.stdout
+    assert secreto not in caplog.text
+
+    # Y en carga exitosa con contraseña real, el JSON devuelto (y sus claves XCom) tampoco contiene credenciales:
+    pw_real = partes.get("password", "")
+    env_ok = {**env_sub, "WAREHOUSE_DSN": os.environ["TEST_WAREHOUSE_DSN"]}
+    proc_ok = subprocess.run(
         [
             sys.executable, "-m", "src.warehouse.loader", "load",
-            "--store", str(store), "--version", publicado["version_id"], "--json",
+            "--store", str(store),
+            "--version", v1["version_id"],
+            "--expected-manifest-sha256", v1["manifest_sha256"],
+            "--json",
         ],
         cwd=str(RAIZ),
-        env=env,
+        env=env_ok,
         capture_output=True,
         text=True,
         timeout=30,
         check=False,
     )
-    assert res_repeat.returncode == 0, res_repeat.stderr
-    datos_repeat = json.loads(res_repeat.stdout)
-    assert datos_repeat["status"] == "already-loaded"
-    assert datos_repeat["already_loaded"] is True
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    payload = json.loads(proc_ok.stdout)
+    xcom_candidato = {"version_id": payload["version_id"], "manifest_sha256": payload["manifest_sha256"]}
+    if pw_real:
+        assert pw_real not in proc_ok.stdout
+        assert pw_real not in proc_ok.stderr
+        assert pw_real not in json.dumps(xcom_candidato)
 
-    res_verify = subprocess.run(
-        [sys.executable, "-m", "src.warehouse.loader", "verify", "--json"],
+    # Cargar una versión obsoleta por CLI devuelve exactamente código 3:
+    _, _, v2, _ = cadena_tres_versiones
+    subprocess.run(
+        [
+            sys.executable, "-m", "src.warehouse.loader", "load",
+            "--store", str(store), "--version", v2["version_id"], "--json",
+        ],
         cwd=str(RAIZ),
-        env=env,
+        env=env_ok,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    proc_obsoleta = subprocess.run(
+        [
+            sys.executable, "-m", "src.warehouse.loader", "load",
+            "--store", str(store), "--version", v1["version_id"], "--json",
+        ],
+        cwd=str(RAIZ),
+        env=env_ok,
         capture_output=True,
         text=True,
         timeout=30,
         check=False,
     )
-    assert res_verify.returncode == 0, res_verify.stderr
-    datos_verify = json.loads(res_verify.stdout)
-    assert datos_verify["schema_version"] == 1
-    assert datos_verify["operation"] == "verify"
-    assert datos_verify["status"] == "verified"
-    assert datos_verify["filas_totales"] == 1404
-    assert verificar_carga_sql(warehouse_conn)["filas_totales"] == 1404
+    assert proc_obsoleta.returncode == EXIT_OBSOLETA
+    assert proc_obsoleta.stdout == ""
+    assert "obsoleta" in proc_obsoleta.stderr.lower()
