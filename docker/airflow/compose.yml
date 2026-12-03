@@ -230,6 +230,29 @@ services:
     mem_limit: 512m
     restart: "no"
 
+  warehouse-cli:
+    image: ${AIRFLOW_IMAGE}
+    platform: linux/amd64
+    pull_policy: never
+    profiles: [warehouse]
+    user: "${AIRFLOW_UID}:0"
+    working_dir: /opt/project
+    env_file:
+      - path: ${WAREHOUSE_CLIENT_SECRETS_FILE:?Falta el archivo externo de conexión del warehouse}
+        required: true
+    entrypoint: /opt/pipeline-python
+    volumes:
+      - type: bind
+        source: ${PIPELINE_MOUNT_DIR}
+        target: /store
+        bind:
+          create_host_path: false
+    depends_on:
+      postgres-warehouse:
+        condition: service_healthy
+    mem_limit: 768m
+    restart: "no"
+
 volumes:
   postgres-data:
   warehouse-data:
