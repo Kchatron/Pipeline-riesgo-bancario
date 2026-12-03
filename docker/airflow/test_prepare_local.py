@@ -98,3 +98,16 @@ def test_preparacion_conserva_id_exacto(preparador, monkeypatch, tmp_path, capsy
     evidencia = json.loads((Path(resultado["state"]) / "evidence/before.json").read_text())
     assert evidencia["image_id"] == IMAGE_ID
     assert list((Path(resultado["state"]) / "data").iterdir()) == []
+
+    pg_secret = Path(json.loads(env["POSTGRES_SECRETS_FILE"]))
+    wh_secret = Path(json.loads(env["WAREHOUSE_SECRETS_FILE"]))
+    wh_client = Path(json.loads(env["WAREHOUSE_CLIENT_SECRETS_FILE"]))
+    assert wh_secret.stat().st_mode & 0o777 == 0o600
+    assert wh_client.stat().st_mode & 0o777 == 0o600
+    pw_pg = pg_secret.read_text().strip().split("=", 1)[1]
+    pw_wh = wh_secret.read_text().strip().split("=", 1)[1]
+    assert pw_wh != pw_pg
+    assert wh_client.read_text().strip() == (
+        f"WAREHOUSE_DSN=postgresql://warehouse:{pw_wh}@postgres-warehouse:5432/riesgo_bancario"
+    )
+    assert pw_wh not in json.dumps(resultado)
