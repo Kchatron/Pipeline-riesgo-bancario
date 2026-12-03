@@ -71,7 +71,13 @@ def main():
         (estado / nombre).mkdir(mode=0o700)
     proyecto = "historico-airflow-" + uuid4().hex[:10]
     password_pg = secrets.token_urlsafe(32)
+    password_wh = secrets.token_urlsafe(32)
     escribir_nuevo(estado / "secrets/postgres.env", f"POSTGRES_PASSWORD={password_pg}\n")
+    escribir_nuevo(estado / "secrets/warehouse.env", f"POSTGRES_PASSWORD={password_wh}\n")
+    escribir_nuevo(
+        estado / "secrets/warehouse-client.env",
+        f"WAREHOUSE_DSN=postgresql://warehouse:{password_wh}@postgres-warehouse:5432/riesgo_bancario\n",
+    )
     escribir_nuevo(estado / "secrets/airflow.env", "\n".join([
         f"AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:{password_pg}@postgres/airflow",
         "AIRFLOW__CORE__FERNET_KEY=" + base64.urlsafe_b64encode(secrets.token_bytes(32)).decode(),
@@ -86,6 +92,8 @@ def main():
         "PIPELINE_MOUNT_DIR": str(estado / "data"), "SBS_SOURCE_DIR": str(sbs),
         "AIRFLOW_SECRETS_FILE": str(estado / "secrets/airflow.env"),
         "POSTGRES_SECRETS_FILE": str(estado / "secrets/postgres.env"),
+        "WAREHOUSE_SECRETS_FILE": str(estado / "secrets/warehouse.env"),
+        "WAREHOUSE_CLIENT_SECRETS_FILE": str(estado / "secrets/warehouse-client.env"),
     }
     escribir_nuevo(estado / "local.env", "\n".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in variables.items()) + "\n")
     previo = {
