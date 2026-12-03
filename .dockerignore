@@ -25,6 +25,7 @@ dags/**
 !dags/historico_mensual.py
 !tests/test_historico_publish.py
 !tests/test_publication_package.py
+!tests/test_train_models.py
 !data/
 data/**
 !data/processed/
