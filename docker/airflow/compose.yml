@@ -85,6 +85,28 @@ services:
     mem_limit: 512m
     restart: unless-stopped
 
+  postgres-warehouse:
+    # Mismo digest oficial fijado; Data Plane financiero aislado de metadatos Airflow.
+    image: postgres:16.15-bookworm@sha256:0ea6700a3b4f0ae6ce746519073558aed4d88a79d8d07622a9a644946c7319c4
+    platform: linux/amd64
+    pull_policy: never
+    env_file:
+      - path: ${WAREHOUSE_SECRETS_FILE:?Falta el archivo externo de secretos del warehouse}
+        required: true
+    environment:
+      POSTGRES_USER: warehouse
+      POSTGRES_DB: riesgo_bancario
+    volumes:
+      - warehouse-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, warehouse, -d, riesgo_bancario]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    mem_limit: 512m
+    restart: unless-stopped
+
   airflow-init:
     <<: *airflow-common
     command: [db, migrate]
@@ -122,6 +144,11 @@ services:
     <<: *airflow-common
     hostname: scheduler
     command: scheduler
+    env_file:
+      - path: ${AIRFLOW_SECRETS_FILE:?Falta el archivo externo de secretos}
+        required: true
+      - path: ${WAREHOUSE_CLIENT_SECRETS_FILE:?Falta el archivo externo de conexión del warehouse}
+        required: true
     volumes:
       - type: bind
         source: ${AIRFLOW_LOGS_DIR}
@@ -185,5 +212,24 @@ services:
     mem_limit: 768m
     restart: "no"
 
+  warehouse-init:
+    image: ${AIRFLOW_IMAGE}
+    platform: linux/amd64
+    pull_policy: never
+    profiles: [warehouse]
+    user: "${AIRFLOW_UID}:0"
+    working_dir: /opt/project
+    env_file:
+      - path: ${WAREHOUSE_CLIENT_SECRETS_FILE:?Falta el archivo externo de conexión del warehouse}
+        required: true
+    entrypoint: /opt/pipeline-python
+    command: [-m, src.warehouse.db]
+    depends_on:
+      postgres-warehouse:
+        condition: service_healthy
+    mem_limit: 512m
+    restart: "no"
+
 volumes:
   postgres-data:
+  warehouse-data:
