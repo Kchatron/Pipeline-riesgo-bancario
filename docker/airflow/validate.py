@@ -6,6 +6,7 @@ from importlib import metadata, util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -18,7 +19,8 @@ TESTS = {
     "test_historico_cli_json.py", "test_historico_publish.py", "test_publication_package.py",
     "test_historico_ingest.py", "test_historico_ingest_rebuild.py",
     "test_adaptador_cli.py", "test_train_models.py",
-    "test_warehouse_schema.py", "test_warehouse_loader.py", "test_warehouse_queries.py",
+    "test_warehouse_schema.py", "test_warehouse_secretos.py",
+    "test_warehouse_loader.py", "test_warehouse_queries.py",
 }
 AIRFLOW_TESTS = {"test_historico_mensual.py"}
 DAGS = {"historico_mensual.py"}
@@ -73,6 +75,36 @@ def main():
         raise ValueError("La carpeta desplegada debe contener exclusivamente historico_mensual.py")
     if os.environ.get("AIRFLOW__CORE__DAGS_FOLDER") != str(DAG_FOLDER):
         raise ValueError("Airflow debe cargar la carpeta DAG incorporada")
+
+    # Comprobar que el intérprete real de Airflow importa src.warehouse.secretos sin psycopg ni db.
+    airflow_python = shutil.which("python")
+    if not airflow_python or Path(airflow_python) == Path(sys.executable):
+        raise ValueError("No se encontró el intérprete independiente de Airflow en PATH")
+    env_airflow = {k: v for k, v in os.environ.items() if k != "PYTHONNOUSERSITE"}
+    check_secretos = subprocess.run(
+        [
+            airflow_python,
+            "-c",
+            (
+                "import sys; "
+                "import airflow; "
+                "import src.warehouse.secretos as s; "
+                "assert sys.prefix != '/opt/pipeline-venv'; "
+                "assert 'psycopg' not in sys.modules; "
+                "assert 'psycopg_binary' not in sys.modules; "
+                "assert 'src.warehouse.db' not in sys.modules; "
+                "assert s.extraer_secretos_dsn('postgresql://u:p%40ss@h/d') == ('p%40ss', 'p@ss')"
+            ),
+        ],
+        cwd=ROOT,
+        env=env_airflow,
+        text=True,
+        capture_output=True,
+    )
+    if check_secretos.returncode != 0:
+        raise RuntimeError(
+            f"Falló importación aislada de src.warehouse.secretos en el intérprete de Airflow: {check_secretos.stderr}"
+        )
 
     def comprobar_referencias():
         for referencia in referencias["references"]:
@@ -129,7 +161,8 @@ def main():
                "candidate": rebuilt, "features_shape": list(actual.shape), "p75": auditoria,
                "installed": {d.metadata["Name"]: d.version for d in metadata.distributions()},
                "image_files_sha256": inventario, "dag_directory": str(DAG_FOLDER),
-               "deployed_dags_sha256": dag_hashes, "references_verified": True}
+               "deployed_dags_sha256": dag_hashes, "references_verified": True,
+               "airflow_secretos_isolated": True}
     (evidencia / "result.json").write_text(json.dumps(informe, ensure_ascii=False, indent=2, allow_nan=False))
     print(json.dumps({"status": "passed", "candidate_id": rebuilt["candidate_id"],
                       "shape": list(actual.shape), "p75_panels": 10, "evidence": str(evidencia)}))

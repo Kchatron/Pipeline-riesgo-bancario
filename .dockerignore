@@ -27,6 +27,7 @@ dags/**
 !tests/test_publication_package.py
 !tests/test_train_models.py
 !tests/test_warehouse_schema.py
+!tests/test_warehouse_secretos.py
 !tests/test_warehouse_loader.py
 !tests/test_warehouse_queries.py
 !data/
