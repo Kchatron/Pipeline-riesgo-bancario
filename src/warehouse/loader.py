@@ -18,10 +18,13 @@ from src.pipeline.validacion import COLUMNAS_HECHOS
 from src.warehouse.db import (
     ENV_WAREHOUSE_DSN,
     EXIT_PERMANENTE,
+    aplicar_timeouts_transaccion,
     clasificar_error_postgres,
     conectar,
     extraer_secretos_dsn,
+    extraer_sqlstate_postgres,
     inicializar_esquema,
+    resolver_timeouts_ms,
     sanitizar_secreto,
 )
 
@@ -501,6 +504,9 @@ def _cargar_lote_en_transaccion(conn: psycopg.Connection, lote: dict) -> dict:
 
     with conn.transaction():
         with conn.cursor() as cur:
+            # 0. Fijar timeouts transaccionales (SET LOCAL vía set_config) antes del advisory lock.
+            aplicar_timeouts_transaccion(cur)
+
             # 1. Serializar todos los escritores al warehouse antes de leer el puntero activo.
             cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (CLAVE_ADVISORY_LOCK,))
 
@@ -767,6 +773,33 @@ def _construir_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _emitir_error_cli(
+    *,
+    como_json: bool,
+    operacion: str,
+    codigo: int,
+    es_transitorio: bool,
+    sqlstate: str | None,
+    mensaje: str,
+    secretos: tuple[str | None, ...],
+) -> None:
+    mensaje_limpio = sanitizar_secreto(mensaje, *secretos)
+    if como_json:
+        payload_error = {
+            "schema_version": 1,
+            "operation": operacion,
+            "status": "error",
+            "exit_code": codigo,
+            "transient": es_transitorio,
+            "sqlstate": sqlstate,
+            "error": mensaje_limpio,
+        }
+        salida_err = json.dumps(payload_error, ensure_ascii=False, allow_nan=False)
+        print(sanitizar_secreto(salida_err, *secretos), file=sys.stderr)
+    else:
+        print(f"Error: {mensaje_limpio}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _construir_parser().parse_args(argv)
     dsn_usado = args.dsn if args.dsn is not None else os.environ.get(ENV_WAREHOUSE_DSN)
@@ -777,6 +810,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
+        # Validar variables de timeout antes de abrir conexión a PostgreSQL (1 solo intento por CLI).
+        resolver_timeouts_ms()
         if args.comando == "load":
             # Validar manifiesto esperado, cadena de ancestros y lote ANTES de conectar a PostgreSQL.
             resuelta = resolver_fuente_version(
@@ -799,22 +834,47 @@ def main(argv: list[str] | None = None) -> int:
                 lote = preparar_lote_desde_version(resuelta, store=args.store)
             with conectar(args.dsn) as conn:
                 with conn.transaction():
+                    with conn.cursor() as cur:
+                        aplicar_timeouts_transaccion(cur)
                     if lote is not None:
                         verificacion = verificar_reconciliacion_sql(conn, lote)
                     else:
                         verificacion = verificar_carga_sql(conn)
             payload = {"schema_version": 1, "operation": "verify", "status": "verified", **verificacion}
     except VersionWarehouseObsoleta as error:
-        mensaje = sanitizar_secreto(str(error), *secretos)
-        print(f"Error: {mensaje}", file=sys.stderr)
+        _emitir_error_cli(
+            como_json=args.como_json,
+            operacion=args.comando,
+            codigo=EXIT_OBSOLETA,
+            es_transitorio=False,
+            sqlstate=None,
+            mensaje=str(error),
+            secretos=secretos,
+        )
         return EXIT_OBSOLETA
     except psycopg.Error as error:
-        _, codigo, mensaje = clasificar_error_postgres(error, dsn=dsn_usado)
-        print(f"Error: {mensaje}", file=sys.stderr)
+        es_transitorio, codigo, mensaje = clasificar_error_postgres(error, dsn=dsn_usado)
+        sqlstate = extraer_sqlstate_postgres(error, dsn=dsn_usado)
+        _emitir_error_cli(
+            como_json=args.como_json,
+            operacion=args.comando,
+            codigo=codigo,
+            es_transitorio=es_transitorio,
+            sqlstate=sqlstate,
+            mensaje=mensaje,
+            secretos=secretos,
+        )
         return codigo
     except Exception as error:
-        mensaje = sanitizar_secreto(str(error), *secretos)
-        print(f"Error: {mensaje}", file=sys.stderr)
+        _emitir_error_cli(
+            como_json=args.como_json,
+            operacion=args.comando,
+            codigo=EXIT_PERMANENTE,
+            es_transitorio=False,
+            sqlstate=None,
+            mensaje=str(error),
+            secretos=secretos,
+        )
         return EXIT_PERMANENTE
 
     salida = (
