@@ -1,9 +1,14 @@
 """Contrato del adaptador con procesos simulados: sin Airflow, Docker, Excel ni red."""
 
 from copy import deepcopy
+import fcntl
 import json
 import multiprocessing
+import os
 import signal
+import sys
+import threading
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -325,3 +330,240 @@ def test_cancelacion_reentrante_en_mismo_hilo_no_bloquea_ni_devuelve_exito(monke
             worker.kill()
         worker.join(timeout=5)
         lectura.close()
+
+
+def resultado_load_warehouse(
+    *,
+    version=VERSION,
+    huella=HUELLA,
+    already_loaded=False,
+    filas_sbs=600,
+    filas_bcrp=50,
+):
+    filas_totales = filas_sbs + filas_bcrp
+    return {
+        "schema_version": 1,
+        "operation": "load",
+        "status": "already-loaded" if already_loaded else "loaded",
+        "version_id": version,
+        "manifest_sha256": huella,
+        "already_loaded": already_loaded,
+        "previous_warehouse_version_id": None,
+        "publication_base_version_id": None,
+        "filas_insertadas": 0 if already_loaded else filas_totales,
+        "filas_actualizadas": 0,
+        "filas_sin_cambio": filas_totales if already_loaded else 0,
+        "filas_sbs": filas_sbs,
+        "filas_bcrp": filas_bcrp,
+        "filas_totales": filas_totales,
+        "nulos": 0,
+        "anclas_verificadas": {"2023-01": "49.820000", "2024-01": "57.450000", "2025-01": "60.430000"},
+        "current_version_id": version,
+        "current_manifest_sha256": huella,
+        "claves_extra_warehouse": 0,
+        "claves_faltantes_warehouse": 0,
+        "diferencia_simetrica_contenido": 0,
+    }
+
+
+@pytest.mark.parametrize("already_loaded", [False, True])
+def test_load_warehouse_comando_coherencia_interna_y_already_loaded(proceso, already_loaded):
+    """Valida comando --version/--expected-manifest-sha256 y coherencia interna sin fijar 1296/108/1404."""
+    hijo, popen = proceso
+    esperado = resultado_load_warehouse(already_loaded=already_loaded, filas_sbs=600, filas_bcrp=50)
+    hijo.communicate.return_value = (json.dumps(esperado).encode(), b"")
+
+    obtenido = a.AdaptadorCLI().ejecutar(
+        "load_warehouse",
+        store=STORE,
+        version=VERSION,
+        expected_manifest_sha256=HUELLA,
+    )
+    assert obtenido == esperado
+    argv = popen.call_args.args[0]
+    assert argv == [
+        "/opt/pipeline-python",
+        "-m",
+        "src.warehouse.loader",
+        "load",
+        "--store",
+        STORE,
+        "--version",
+        VERSION,
+        "--expected-manifest-sha256",
+        HUELLA,
+        "--json",
+    ]
+    assert "--dsn" not in argv
+    assert "LATEST" not in argv
+
+
+@pytest.mark.parametrize("opciones", [
+    {},
+    {"version": VERSION},
+    {"expected_manifest_sha256": HUELLA},
+    {"version": "v-invalida", "expected_manifest_sha256": HUELLA},
+    {"version": VERSION, "expected_manifest_sha256": "no-sha256"},
+    {"version": VERSION, "expected_manifest_sha256": HUELLA, "candidato": REBUILD},
+    {"version": VERSION, "expected_manifest_sha256": HUELLA, "mes": "2024-06"},
+])
+def test_load_warehouse_argumentos_invalidos_no_inician_proceso(proceso, opciones):
+    _, popen = proceso
+    with pytest.raises(ValueError):
+        a.AdaptadorCLI().ejecutar("load_warehouse", store=STORE, **opciones)
+    popen.assert_not_called()
+
+
+@pytest.mark.parametrize("mutacion", [
+    "suma_fuentes",
+    "suma_desglose",
+    "already_loaded_con_inserciones",
+    "status_incoherente",
+    "current_version_distinta",
+    "current_hash_distinto",
+    "diff_contenido_no_cero",
+    "claves_extra_no_cero",
+    "nulos_no_cero",
+    "anclas_vacias",
+])
+def test_load_warehouse_rechaza_respuestas_incoherentes(proceso, mutacion):
+    hijo, _ = proceso
+    datos = resultado_load_warehouse(already_loaded=(mutacion == "already_loaded_con_inserciones"))
+    if mutacion == "suma_fuentes":
+        datos["filas_totales"] += 1
+        datos["filas_insertadas"] += 1
+    elif mutacion == "suma_desglose":
+        datos["filas_sin_cambio"] = 1
+    elif mutacion == "already_loaded_con_inserciones":
+        datos["filas_insertadas"] = 1
+        datos["filas_sin_cambio"] -= 1
+    elif mutacion == "status_incoherente":
+        datos["status"] = "already-loaded"
+    elif mutacion == "current_version_distinta":
+        datos["current_version_id"] = "v-" + "f" * 64
+    elif mutacion == "current_hash_distinto":
+        datos["current_manifest_sha256"] = "f" * 64
+    elif mutacion == "diff_contenido_no_cero":
+        datos["diferencia_simetrica_contenido"] = 1
+    elif mutacion == "claves_extra_no_cero":
+        datos["claves_extra_warehouse"] = 1
+    elif mutacion == "nulos_no_cero":
+        datos["nulos"] = 1
+    elif mutacion == "anclas_vacias":
+        datos["anclas_verificadas"] = {}
+    hijo.communicate.return_value = (json.dumps(datos).encode(), b"")
+    with pytest.raises(a.ErrorContratoCLI):
+        a.AdaptadorCLI().ejecutar(
+            "load_warehouse", store=STORE, version=VERSION, expected_manifest_sha256=HUELLA
+        )
+
+
+def test_load_warehouse_parsea_error_json_y_redacta_secretos(proceso, monkeypatch, capsys):
+    hijo, _ = proceso
+    secreto = "CLAVE_ADAPTADOR_4D_999!"
+    dsn = f"postgresql://warehouse:{secreto}@postgres-warehouse:5432/riesgo_bancario"
+    monkeypatch.setenv("WAREHOUSE_DSN", dsn)
+    monkeypatch.setenv("PGPASSWORD", secreto)
+
+    # Error transitorio código 5 con JSON estructurado en stderr.
+    hijo.returncode = 5
+    err_json = {
+        "schema_version": 1,
+        "operation": "load",
+        "status": "error",
+        "exit_code": 5,
+        "transient": True,
+        "sqlstate": "55P03",
+        "error": f"lock timeout con {dsn}",
+    }
+    hijo.communicate.return_value = (b"", (json.dumps(err_json) + "\n").encode())
+    with pytest.raises(a.ErrorCLI) as exc_info:
+        a.AdaptadorCLI().ejecutar(
+            "load_warehouse", store=STORE, version=VERSION, expected_manifest_sha256=HUELLA
+        )
+    assert exc_info.value.returncode == 5
+    assert exc_info.value.sqlstate == "55P03"
+    assert exc_info.value.error_json["transient"] is True
+    assert secreto not in exc_info.value.stderr
+    assert secreto not in str(exc_info.value)
+    assert secreto not in capsys.readouterr().err
+
+    # Error libpq plano sin JSON/sqlstate (DNS / Connection refused) conserva código 5 y redacta secreto.
+    hijo.returncode = 5
+    hijo.communicate.return_value = (
+        b"",
+        f"could not translate host name ({dsn}) PGPASSWORD={secreto}\n".encode(),
+    )
+    with pytest.raises(a.ErrorCLI) as exc_libpq:
+        a.AdaptadorCLI().ejecutar(
+            "load_warehouse", store=STORE, version=VERSION, expected_manifest_sha256=HUELLA
+        )
+    assert exc_libpq.value.returncode == 5
+    assert exc_libpq.value.error_json is None
+    assert exc_libpq.value.sqlstate is None
+    assert secreto not in exc_libpq.value.stderr
+    assert secreto not in capsys.readouterr().err
+
+
+def test_cancelacion_real_termina_hijo_nieto_y_libera_lock_sin_huerfanos(tmp_path, monkeypatch):
+    """Simula execution_timeout -> cancelar() con subproceso real: cero huérfanos y lock liberado."""
+    lock_file = tmp_path / "warehouse.lock"
+    ready_file = tmp_path / "pids.json"
+    worker_script = tmp_path / "bloqueado.py"
+    worker_script.write_text(
+        "import fcntl, json, subprocess, sys, time\n"
+        f"fh = open({str(lock_file)!r}, 'w')\n"
+        "fcntl.flock(fh.fileno(), fcntl.LOCK_EX)\n"
+        "nieto = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(ready_file)!r}, 'w').write(json.dumps({{'child': __import__('os').getpid(), 'grandchild': nieto.pid}}))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(a, "DIRECTORIO", str(tmp_path))
+    monkeypatch.setattr(
+        a,
+        "_argumentos",
+        lambda *args, **kwargs: ([sys.executable, str(worker_script)], None),
+    )
+
+    adaptador = a.AdaptadorCLI()
+    pids = {}
+
+    def cancelar_cuando_tome_lock():
+        limite = time.monotonic() + 10.0
+        while time.monotonic() < limite:
+            if ready_file.exists() and ready_file.stat().st_size > 0:
+                pids.update(json.loads(ready_file.read_text(encoding="utf-8")))
+                break
+            time.sleep(0.05)
+        adaptador.cancelar()
+
+    hilo = threading.Thread(target=cancelar_cuando_tome_lock, daemon=True)
+    hilo.start()
+    inicio = time.monotonic()
+    with pytest.raises(a.CancelacionCLI):
+        adaptador.ejecutar("load_warehouse", store=STORE, version=VERSION, expected_manifest_sha256=HUELLA)
+    duracion = time.monotonic() - inicio
+    hilo.join(timeout=5)
+
+    assert duracion < 10.0
+    assert "child" in pids and "grandchild" in pids
+
+    # Verificar que ni el hijo ni el nieto quedaron vivos (cero huérfanos).
+    for nombre, pid in pids.items():
+        limite = time.monotonic() + 3.0
+        vivo = True
+        while time.monotonic() < limite:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                vivo = False
+                break
+            time.sleep(0.05)
+        assert not vivo, f"Proceso {nombre} (PID {pid}) quedó huérfano tras cancelar()"
+
+    # Verificar que el lock quedó liberado de inmediato.
+    with lock_file.open("a+") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
