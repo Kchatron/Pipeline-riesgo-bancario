@@ -30,6 +30,7 @@ dags/**
 !tests/test_warehouse_secretos.py
 !tests/test_warehouse_loader.py
 !tests/test_warehouse_queries.py
+!tests/test_packaging.py
 !data/
 data/**
 !data/processed/

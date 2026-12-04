@@ -21,6 +21,7 @@ TESTS = {
     "test_adaptador_cli.py", "test_train_models.py",
     "test_warehouse_schema.py", "test_warehouse_secretos.py",
     "test_warehouse_loader.py", "test_warehouse_queries.py",
+    "test_packaging.py",
 }
 AIRFLOW_TESTS = {"test_historico_mensual.py"}
 DAGS = {"historico_mensual.py"}

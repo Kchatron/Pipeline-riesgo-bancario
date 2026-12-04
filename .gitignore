@@ -3,10 +3,13 @@ venv/
 env/
 .venv/
 
-# Archivos de caché de Python
+# Archivos de caché y empaquetado de Python
 __pycache__/
 *.pyc
 .pytest_cache/
+*.egg-info/
+build/
+dist/
 
 # Archivos del sistema operativo e IDEs
 .DS_Store
