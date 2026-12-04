@@ -1,191 +1,247 @@
-# Pipeline de Datos y Estimación de Riesgo de Morosidad Bancaria en el Perú (2023–2025)
+<div align="center">
+
+# Pipeline de Riesgo de Morosidad Bancaria en el Perú (2023–2025)
+
+**Plataforma End-to-End de Data Engineering y Machine Learning Predictivo**<br>
+Ingesta resiliente de fuentes regulatorias oficiales (SBS y BCRP), almacén histórico inmutable, Data Warehouse en PostgreSQL 16, orquestación en Apache Airflow 3.3.2 y validación *out-of-time* con `scikit-learn`.
 
 [![CI](https://github.com/Kchatron/Pipeline-riesgo-bancario/actions/workflows/ci.yml/badge.svg)](https://github.com/Kchatron/Pipeline-riesgo-bancario/actions/workflows/ci.yml)
+![Python 3.14](https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white)
+![Apache Airflow 3.3.2](https://img.shields.io/badge/Apache%20Airflow-3.3.2-017CEE?logo=apacheairflow&logoColor=white)
+![PostgreSQL 16](https://img.shields.io/badge/PostgreSQL-16.15-4169E1?logo=postgresql&logoColor=white)
+![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
+![scikit-learn](https://img.shields.io/badge/scikit--learn-1.9.1-F7931E?logo=scikitlearn&logoColor=white)
+![Ruff](https://img.shields.io/badge/Ruff-0.17.1-261230?logo=ruff&logoColor=D7FF64)
 
-Pipeline integral de **Ingeniería de Datos (ETL)** y **Machine Learning Predictivo** diseñado para monitorear, integrar y proyectar el riesgo crediticio y la morosidad en el sistema bancario peruano para el periodo mensual 2023–2025. 
+[Contexto y Alcance](#1-por-qué-este-proyecto-y-cuál-es-su-alcance) · [Cifras Reales](#2-el-proyecto-en-cifras-reales) · [Arquitectura y ETL](#3-arquitectura-end-to-end-y-recorrido-del-pipeline) · [Machine Learning](#4-modelado-predictivo-y-reglas-de-decisión) · [CI/CD y Stack](#5-calidad-continua-cicd-y-stack-tecnológico) · [Ejecución Rápida](#6-guía-de-ejecución-rápida) · [Decisiones Clave](#7-decisiones-de-ingeniería-y-tradeoffs)
 
-Integra indicadores macroeconómicos provistos por el **Banco Central de Reserva del Perú (BCRP)** con boletines financieros de la **Superintendencia de Banca, Seguros y AFP (SBS)** en un modelo dimensional (esquema estrella), derivando un dataset analítico con rezagos temporales (*lags*) libres de fuga de datos (*data leakage*) para comparar modelos de clasificación y regresión.
-
----
-
-## 1. Alcance del Proyecto
-
-- **Entidades Financieras (5 Bancos MVP):** Banco de Crédito del Perú (BCP), BBVA, Interbank, Scotiabank y Mibanco.
-  > *Nota de diseño:* El agregado `"Total Banca Múltiple"` se conserva en el consolidado dimensional para validación de anclas históricas y agregados del sistema, pero se excluye explícitamente del dataset de Machine Learning para evitar sesgos de encuadre en las entidades individuales.
-- **Ventana Temporal:** Enero 2023 a Diciembre 2025 (36 meses continuos, frecuencia mensual).
-- **Segmentos Crediticios:** Créditos de Consumo y Créditos Hipotecarios (segmentos estables y metodológicamente homogéneos según la normativa SBS).
-- **Fuentes de Información:**
-  1. **BCRP (API pública JSON):**
-     - Tipo de cambio interbancario PEN/USD (`PN01207PM`).
-     - Tasa de interés de referencia de política monetaria (`PD04722MM`).
-     - Inflación IPC var% anual 12 meses (`PN01273PM`).
-  2. **SBS (Boletines Estadísticos Excel):**
-     - Boletín B-2362: Índices de Morosidad por tipo de crédito.
-     - Boletín B-2334: Créditos Directos y Cartera Atrasada.
-     - Reporte Tasa Activa Promedio MN por tipo de crédito y empresa.
+</div>
 
 ---
 
-## 2. Estructura del Repositorio
+## 1. Por qué este proyecto y cuál es su alcance
 
-```text
-├── Graficas_Comparativas_Modelos/           # Gráficos diagnósticos y matrices de confusión (PNG 300 DPI)
-│   ├── 01_comparativa_metricas_clasificacion.png
-│   ├── 02_matrices_confusion.png
-│   ├── 03_cuadro_comparativo_resumen.png
-│   ├── 04_regresion_lineal_pred_vs_real.png
-│   └── 05_coeficientes_regresion_lineal.png
-├── data/
-│   ├── processed/
-│   │   ├── dataset_ml_features.csv          # Dataset analítico final (340 filas, 23 columnas)
-│   │   ├── ejemplo_decisiones_test_2025.csv # Artefacto de triaje operativo de riesgo (120 filas)
-│   │   └── sbs_consolidado_2023_2025.csv    # Consolidado SBS armonizado (1,296 registros)
-│   └── raw/
-│       ├── BCRP/                            # Series macroeconómicas crudas (CSV wide y long)
-│       └── SBS/                             # 108 reportes Excel oficiales (36 meses × 3 reportes)
-├── notebooks/                               # Análisis exploratorio y prototipado
-├── src/
-│   ├── data/
-│   │   ├── bcrp_extractor.py                # Extractor de series macroeconómicas vía API BCRP
-│   │   └── sbs_extractor.py                 # Extractor dinámico y compuertas de integridad SBS
-│   ├── features/
-│   │   └── build_features.py                # Transformación ancho/largo, rezagos y definición de targets
-│   └── models/
-│       ├── decision_rules.py                # Capa de reglas de negocio operativas sobre probabilidades
-│       └── train_models.py                  # Modelado out-of-time, evaluación y generación de gráficas
-├── tests/
-│   ├── test_calidad_datos.py                # Pruebas automatizadas de calidad (DQ) y anclas históricas
-│   └── test_features.py                     # Validación de anti-leakage y cálculo de umbral en Train
-├── docs/historico/diseno-pipeline-riesgo-bancario-pe.md    # Especificación de arquitectura y modelo de datos
-├── requirements.txt                         # Dependencias con cotas mínimas del pipeline
-└── README.md                                # Documentación principal
-```
+Monitorear el deterioro crediticio en la banca peruana exige cruzar dos mundos que no hablan el mismo idioma técnico: los **boletines estadísticos Excel de la SBS** —cuya estructura de filas, encabezados y notas cambia entre meses— y las **series macroeconómicas del BCRP**.
+
+Lo que nació como un reto académico para anticipar regímenes de estrés de morosidad fue rediseñado de punta a punta como una **plataforma de Ingeniería de Datos de nivel productivo**: extracción tolerante a cambios estructurales, publicación atómica de versiones inmutables, un Data Warehouse financiero aislado en PostgreSQL 16, orquestación contenedorizada en Apache Airflow 3.3.2 y pruebas automatizadas en la nube.
+
+### Alcance funcional y reglas de dominio
+
+- **Entidades evaluadas (5 Bancos MVP):** **BCP**, **BBVA**, **Interbank**, **Scotiabank** y **Mibanco**.
+  - *Regla de diseño:* El agregado **`Total Banca Múltiple`** se conserva en la tabla de hechos y en PostgreSQL para validar anclas oficiales y comparar contra el sistema, pero se **excluye estrictamente** del dataset de Machine Learning para evitar sesgar a las entidades individuales. (Banco de la Nación y micro/pequeña empresa quedan fuera del alcance).
+- **Segmentos crediticios:** **Consumo** e **Hipotecario**, seleccionados por su homogeneidad metodológica bajo normativa SBS.
+- **Horizonte temporal:** **Enero 2023 – Diciembre 2025** (`36` cortes mensuales continuos sin huecos).
+- **Fuentes primarias oficiales:**
+  - **SBS (108 reportes Excel):** Boletín `B-2334` (Créditos Directos y Cartera Atrasada), Boletín `B-2362` (Morosidad por tipo de crédito) y reporte de `Tasas Activas Anuales en MN`.
+  - **BCRP (API pública JSON):** Tipo de cambio interbancario PEN/USD (`PN01207PM`), Tasa de referencia de política monetaria (`PD04722MM`) e Inflación IPC 12 meses (`PN01273PM`).
 
 ---
 
-## 3. Instalación y Requisitos
+## 2. El Proyecto en Cifras Reales
 
-El proyecto requiere **Python 3.10+**. Se recomienda utilizar un entorno virtual dedicado:
+Todos los conteos, anclas regulatorias y métricas predictivas están protegidos por pruebas automatizadas en cada *commit*:
+
+| Dimensión | Métrica Real Verificada | Significado Técnico y de Negocio |
+| :--- | :--- | :--- |
+| **Ingesta Regulatoria** | **108 Excels SBS + 3 series BCRP** | 36 meses × 3 reportes SBS (`1,296` registros) + `108` observaciones macroeconómicas con **0 valores nulos**. |
+| **Anclas Oficiales SBS** | **49.82% · 57.45% · 60.43%** | Tasa Activa MN (`Total Banca Múltiple`, `Consumo`) validada exactamente en `2023-01`, `2024-01` y `2025-01`. |
+| **Data Warehouse** | **1,404 hechos · `NUMERIC(18,6)`** | Esquema estrella en PostgreSQL 16 (`7` tablas, `5` vistas SQL y `4` consultas analíticas `READ ONLY`). |
+| **Matriz Analítica ML** | **340 filas × 23 columnas** | 5 bancos × 2 carteras × 34 meses efectivos tras rezagos `t-1` y `t-2`; libre de *data leakage*. |
+| **Desempeño en Test 2025** | **AUC 0.8427 (LogReg) · $R^2$ 0.9920** | Evaluación *out-of-time* pura sobre los 120 casos de 2025 (KNN `k=5` logra AUC `0.8373` y Accuracy `72.50%`). |
+| **Orquestación y Calidad** | **DAG de 7 tareas · 454 + 21 tests** | Airflow 3.3.2 en Docker Compose y **3 jobs paralelos en GitHub Actions** con bloqueo SHA-256. |
+
+---
+
+## 3. Arquitectura End-to-End y Recorrido del Pipeline
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture/architecture-dark.png">
+  <img alt="Arquitectura End-to-End del Pipeline de Riesgo Bancario" src="docs/architecture/architecture.png" width="100%">
+</picture>
+
+El flujo de datos está dividido en **cuatro etapas desacopladas** para garantizar trazabilidad, atomicidad y cero corrupción silenciosa:
+
+### Etapa 1 — Extracción Resiliente y Compuertas de Calidad (`src/data/`)
+- **Cero posiciones fijas en Excel:** El extractor SBS inspecciona dinámicamente los encabezados por patrones de texto normalizado para absorber cambios mensuales de formato en los boletines oficiales.
+- **Política *Fail-Fast*:** `validar_integridad_temporal()` exige los 36 periodos continuos y verifica las anclas históricas oficiales antes de aceptar la extracción; cualquier anomalía interrumpe el proceso con `ValueError` explícito.
+
+### Etapa 2 — Transformación Anti-Leakage y Almacén Inmutable (`src/features/` + `src/pipeline/`)
+- **Ingeniería de variables sin fuga temporal:** Construye rezagos `t-1` y `t-2` aislados por `(banco_id, tipo_credito_id)` y calcula el umbral crítico de morosidad (**percentil 75**) usando únicamente la historia de entrenamiento (`<= 2024-12`).
+- **Publicación atómica `v-HASH` / `LATEST`:** Cada corrida sella sus artefactos y hashes SHA-256 en un directorio inmutable (`versions/v-<hash>/`), sincroniza a disco (`fsync`) y conmuta el puntero `LATEST` con `os.replace` bajo bloqueo exclusivo (`flock`), evitando lecturas parciales.
+
+### Etapa 3 — Data Warehouse Financiero en PostgreSQL 16 (`src/warehouse/`)
+- **Infraestructura aislada:** Corre en un servicio dedicado (`postgres-warehouse`) dentro de una red privada sin puertos expuestos al host y separado físicamente de la base de metadatos de Airflow.
+- **Carga transaccional y reconciliación SQL:** Adquiere `pg_advisory_xact_lock`, aplica *timeouts* transaccionales acotados, ejecuta `UPSERT` idempotente sobre `fact_indicador_financiero` (`NUMERIC(18,6)`) y reconcilia en SQL que la diferencia simétrica entre la versión publicada y la tabla sea exactamente cero antes de confirmar el `COMMIT`.
+- **Consumo analítico seguro:** Expone 5 vistas dimensionales (sin multiplicación de filas al cruzar con variables macroeconómicas) y 4 consultas ejecutadas estrictamente en `SET TRANSACTION READ ONLY`.
+
+### Etapa 4 — Orquestación Productiva en Apache Airflow 3.3.2 (`dags/` + `src/orquestacion/`)
+- **Doble entorno Python aislado:** La imagen Docker mantiene intacto el entorno de Airflow y ejecuta toda la lógica del pipeline mediante subprocesos IPC sobre `/opt/pipeline-venv` de solo lectura.
+- **DAG `historico_mensual` (7 tareas):** Encadena `ingest >> verify_ingest >> rebuild >> verify_rebuild >> publish >> verify_version >> load_warehouse`. `load_warehouse` consume el par exacto `(version_id, manifest_sha256)` vía XCom, reintenta únicamente fallos transitorios de red/bloqueo (código `5`) y cancela limpiamente sesiones activas en PostgreSQL (`SIGTERM` → `conn.cancel()`) ante vencimientos de tiempo.
+
+---
+
+## 4. Modelado Predictivo y Reglas de Decisión
+
+Al tratarse de series de tiempo en panel bancario, una partición aleatoria filtraría información futura en el entrenamiento. Todo el modelado en `scikit-learn` (`StandardScaler` + `OneHotEncoder` dentro de `ColumnTransformer`) respeta una **partición temporal estricta (*out-of-time*)**:
+
+- **Entrenamiento (`Train`):** Marzo 2023 – Diciembre 2024 (`220` observaciones = 22 meses × 10 carteras, `64.7%`).
+- **Prueba futura (`Test`):** Enero 2025 – Diciembre 2025 (`120` observaciones = 12 meses × 10 carteras, `35.3%`).
+
+### 4.1 Clasificación de Regímenes de Estrés (`riesgo_alto`)
+
+Predice si la morosidad del mes superará el percentil 75 histórico de esa entidad y cartera:
+
+| Modelo (`scikit-learn`) | Rol | Accuracy (Test) | Precision (Clase 1) | Recall (Clase 1) | F1-Score | ROC-AUC (Test 2025) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Regresión Logística** | Baseline interpretable | 64.17% | 40.62% | **83.87%** | 0.5474 | **0.8427** |
+| **KNN Classifier (`k=5`)** | No paramétrico | **72.50%** | **48.08%** | 80.65% | **0.6024** | 0.8373 |
+
+- **Lectura técnica:** Ambos modelos superan **0.83 de ROC-AUC** y **80% de sensibilidad (*Recall*)** fuera de muestra sin fuga del umbral P75. **KNN (`k=5`)** ofrece el mejor balance global (F1 `0.6024`), mientras que la **Regresión Logística** maximiza la captura de alertas tempranas (`Recall 83.87%`, apenas 5 falsos negativos en todo 2025).
+
+### 4.2 Regresión Lineal sobre `morosidad_t` Continua
+
+Cuantifica la inercia de cartera y el impacto de las variables macroeconómicas sobre la tasa exacta de morosidad en 2025:
+
+| Métrica Continua | Train (2023–2024) | Test Out-of-Time (2025) | Factores Explicativos Principales (Coeficientes Estandarizados / Dummy) |
+| :--- | :---: | :---: | :--- |
+| **$R^2$ Score** | 0.9712 | **0.9920** | `morosidad_lag1` (**+1.0515**): fuerte persistencia autorregresiva mensual. |
+| **MAE** | 0.1221 pp | **0.1066 pp** | `banco_id_Mibanco` (**+0.1435**) y `tasa_referencia_lag1` (**+0.0710**): prima microfinanciera y presión monetaria. |
+| **RMSE** | 0.1721 pp | **0.1449 pp** | `tipo_credito_id_Hipotecario` (**-0.1362**): mayor resiliencia estructural frente a consumo. |
+
+### 4.3 Capa de Triaje Operativo (Test 2025, `N = 120`)
+
+Las probabilidades de la Regresión Logística alimentan una capa determinista de reglas de negocio (`src/models/decision_rules.py`) que traduce las predicciones en acciones operativas auditables:
+
+| Nivel de Riesgo | Corte de Probabilidad | Casos en 2025 | Eventos Reales de Estrés | Acción Operativa Sugerida |
+| :---: | :---: | :---: | :---: | :--- |
+| **Bajo** | `P < 0.35` | **18 (15.0%)** | **0 de 18 (0 FN)** | Aprobación automática y monitoreo estándar (banda segura sin falsos negativos). |
+| **Medio** | `0.35 <= P < 0.65` | **65 (54.2%)** | 11 de 65 | Revisión preventiva de cartera, ajuste de tasa y garantías. |
+| **Alto** | `P >= 0.65` | **37 (30.8%)** | 20 de 37 | Alerta temprana prioritaria y auditoría focalizada de exposición. |
+
+### 4.4 Resultados Visuales en Test 2025
+
+<p align="center">
+  <img src="Graficas_Comparativas_Modelos/01_comparativa_metricas_clasificacion.png" alt="Comparativa de Métricas de Clasificación en Test 2025" width="49%">
+  <img src="Graficas_Comparativas_Modelos/02_matrices_confusion.png" alt="Matrices de Confusión Out-of-Time 2025" width="49%">
+</p>
+<p align="center">
+  <img src="Graficas_Comparativas_Modelos/04_regresion_lineal_pred_vs_real.png" alt="Regresión Lineal Morosidad Real vs Predicha en Test 2025" width="72%">
+</p>
+
+---
+
+## 5. Calidad Continua (CI/CD) y Stack Tecnológico
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture/cicd-dark.png">
+  <img alt="Pipeline CI/CD en GitHub Actions con 3 Jobs Paralelos" src="docs/architecture/cicd.png" width="100%">
+</picture>
+
+Cada cambio pasa por **3 jobs paralelos en GitHub Actions** (`.github/workflows/ci.yml`): verificación de estilo e invariantes con hashes SHA-256 (`lint-and-test`), pruebas transaccionales contra un contenedor oficial de **PostgreSQL 16.15** (`warehouse-postgres-tests`) y construcción limpia de la imagen **Airflow 3.3.2** con validación *golden master* y pruebas SDK sin acceso a red (`airflow-image-and-tests`).
+
+| Área | Tecnologías Principales | Responsabilidad en el Sistema |
+| :--- | :--- | :--- |
+| **Core y Empaquetado** | Python `3.14`, `setuptools`, `pipeline.lock` | Paquete instalable (`pipeline-riesgo-bancario`), 3 CLIs oficiales y 33 wheels fijados por SHA-256. |
+| **ETL y Almacén** | `pandas 3.0.5`, `openpyxl`, `xlrd`, `requests` | Extracción dinámica SBS/BCRP, compuertas de calidad y versiones inmutables atómicas (`LATEST`). |
+| **Data Warehouse** | PostgreSQL `16.15`, `psycopg 3.3.9`, SQL | Esquema estrella `NUMERIC(18,6)`, reconciliación exacta, `pg_advisory_xact_lock` y vistas `READ ONLY`. |
+| **Orquestación** | Apache Airflow `3.3.2`, Docker Compose | DAG manual de 7 tareas, aislamiento de intérpretes, reintentos por `SQLSTATE` y secretos externos. |
+| **ML y Calidad** | `scikit-learn 1.9.1`, `pytest 9.1.1`, `Ruff` | Validación *out-of-time*, capa de decisión operativa y 475 verificaciones automatizadas totales. |
+
+> Para revisar versiones exactas, esquemas internos y justificación por herramienta, consulta **[docs/STACK.md](docs/STACK.md)**.
+
+---
+
+## 6. Guía de Ejecución Rápida
+
+### Opción A — Ejecución Local Rápida (CLI + Tests + Machine Learning)
+
+Ideal para inspeccionar el código, correr la suite de pruebas y reproducir los modelos en minutos (requiere **Python 3.11+**, recomendado `3.14`):
 
 ```bash
-# 1. Clonar el repositorio
-git clone <URL_DEL_REPOSITORIO>
-cd "Proyecto Inteligencia Artificial"
+git clone https://github.com/Kchatron/Pipeline-riesgo-bancario.git
+cd Pipeline-riesgo-bancario
 
-# 2. Crear y activar el entorno virtual
 python3 -m venv .venv
-source .venv/bin/activate   # En Linux / macOS
-# .venv\Scripts\activate    # En Windows
+source .venv/bin/activate
 
-# 3. Instalar dependencias
-pip install -r requirements.txt
-```
+# Instala el paquete en modo editable con herramientas de desarrollo y entry points CLI
+pip install -e ".[dev]"
 
----
-
-## 4. Ejecución del Pipeline Paso a Paso
-
-El pipeline se encuentra modularizado para ser ejecutado de forma secuencial y reproducible:
-
-### Paso 1: Extracción de Datos Crudos
-
-Descarga y estandariza los datos macroeconómicos del BCRP y procesa los 108 reportes de la SBS aplicando detección dinámica de encabezados:
-
-```bash
-# Extracción macroeconómica (API BCRP)
-python src/data/bcrp_extractor.py
-
-# Extracción y armonización de boletines financieros SBS
-python src/data/sbs_extractor.py
-```
-
-### Paso 2: Validación de Calidad de Datos y Anti-Leakage (Data Quality)
-
-Ejecuta la suite completa de pruebas unitarias automatizadas (`test_calidad_datos.py` y `test_features.py`):
-1. Verifica que la tabla de hechos contenga exactamente 1,296 observaciones con 0 valores nulos.
-2. Valida contra anclas de verdad histórica oficial de la SBS (Tasa Activa Consumo Total Banca Múltiple: Ene-23 = 49.82%, Ene-24 = 57.45%, Ene-25 = 60.43%) y consistencia contable (regla DQ-01).
-3. Certifica que la matriz analítica tenga 340 filas, que no contenga a "Total Banca Múltiple", que los rezagos ($t-1, t-2$) no sufran fuga temporal y que el percentil 75 se calcule exclusivamente sobre el conjunto de entrenamiento:
-
-```bash
+# 1. Verificar estilo e invariantes del pipeline (434 passed sin requerir PostgreSQL activo)
+ruff check src tests dags tests_airflow docker/airflow
 pytest tests/
-```
 
-### Paso 3: Feature Engineering y Rezagos Temporales
+# 2. Inicializar y verificar un almacén histórico inmutable de prueba
+historico-cli init --store /tmp/demo-store --json
+historico-cli verify --store /tmp/demo-store --candidate initial --json
 
-Pivotea la información bancaria a formato ancho, integra los factores macroeconómicos y construye rezagos temporales ($t-1$, $t-2$) por panel bancario-cartera para eliminar el *data leakage*. Define el target continuo `morosidad_t` y el target binario `riesgo_alto` (percentil 75 histórico por banco y cartera):
-
-```bash
-python src/features/build_features.py
-```
-*Salida:* `data/processed/dataset_ml_features.csv` (340 filas útiles sin nulos, 5 bancos × 2 carteras × 34 meses).
-
-### Paso 4: Entrenamiento, Evaluación, Gráficas y Capa de Decisión
-
-Aplica un particionamiento temporal estricto (*out-of-time*), preprocesa con `ColumnTransformer` (`StandardScaler` + `OneHotEncoder`), entrena los modelos, exporta las métricas y gráficos diagnósticos, y aplica la capa de reglas de negocio operativas:
-
-```bash
+# 3. Reproducir entrenamiento out-of-time, métricas y artefacto de decisiones 2025
 python src/models/train_models.py
 ```
-*Salida de decisión:* `data/processed/ejemplo_decisiones_test_2025.csv` (120 expedientes clasificados).
+
+### Opción B — Plataforma Completa en Docker Compose (Airflow 3.3.2 + PostgreSQL 16)
+
+Levanta el entorno productivo local con aislamiento de red, credenciales generadas fuera del repositorio (`0600`) y el Data Warehouse financiero:
+
+```bash
+# 1. Construir la imagen validada (ejecuta pip check, golden master y 21 tests SDK en el build)
+docker build --platform linux/amd64 -f docker/airflow/Dockerfile -t historico-airflow:local .
+IMAGE_ID="$(docker image inspect historico-airflow:local --format '{{.Id}}')"
+
+# 2. Generar directorios y secretos fuera del repositorio
+python3 docker/airflow/prepare_local.py --parent "$HOME/historico-runtime" --image-id "$IMAGE_ID"
+ENV_FILE="$HOME/historico-runtime/historico-airflow/local.env"
+
+# 3. Inicializar almacén inmutable, base financiera PostgreSQL 16 y servicios Airflow
+docker compose --env-file "$ENV_FILE" -f docker/airflow/compose.yml --profile data run --rm data-init
+docker compose --env-file "$ENV_FILE" -f docker/airflow/compose.yml --profile warehouse run --rm warehouse-init
+docker compose --env-file "$ENV_FILE" -f docker/airflow/compose.yml up -d
+
+# 4. Ejecutar consultas analíticas de solo lectura (Q1–Q4) sobre el Data Warehouse
+docker compose --env-file "$ENV_FILE" -f docker/airflow/compose.yml --profile warehouse run --rm \
+  warehouse-cli -m src.warehouse.queries --query all --json
+```
+
+> Guía paso a paso de disparo del DAG en `http://127.0.0.1:8080`, inspección y apagado limpio en **[docker/airflow/README.md](docker/airflow/README.md)**.
 
 ---
 
-## 5. Estrategia de Modelado y Resultados
+## 7. Decisiones de Ingeniería y Tradeoffs
 
-### 5.1 Enfoque de Partición Temporal (Out-of-Time)
-
-A diferencia de los problemas transversales (*cross-sectional*), este proyecto maneja datos de panel temporal. Para evitar sobreoptimismo y evaluar la verdadera capacidad predictiva ante cambios de régimen económico, no se utiliza partición aleatoria:
-- **Entrenamiento (Train):** Marzo 2023 a Diciembre 2024 (22 meses × 10 series = 220 observaciones, 64.7%).
-- **Evaluación (Test):** Enero 2025 a Diciembre 2025 (12 meses × 10 series = 120 observaciones, 35.3%).
-
-### 5.2 Comparación de Modelos de Clasificación (`riesgo_alto`)
-
-Se evalúa la capacidad de anticipar si la morosidad de una entidad superará su umbral histórico crítico ($Q_3$ o percentil 75):
-
-| Modelo | Enfoque | Accuracy (Test) | Precision (Test, Clase 1) | Recall (Test, Clase 1) | F1-Score (Test) | ROC-AUC (Test) |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Regresión Logística** | Baseline | 64.17% | 40.62% | **83.87%** | 0.5474 | **0.8427** |
-| **KNN Classifier ($k=5$)** | Avanzado | **72.50%** | **48.08%** | 80.65% | **0.6024** | 0.8373 |
-
-*Hallazgo clave:* Al derivar el percentil 75 estrictamente del periodo de entrenamiento (2023–2024), se eliminó la fuga de la frontera de decisión hacia el año 2025. Ambos clasificadores logran una sólida capacidad de discriminación en test fuera de muestra, con un **ROC-AUC superior a 0.83** y una sensibilidad (*Recall*) que supera el 80% en la detección oportuna de regímenes de estrés crediticio en 2025. KNN ($k=5$) alcanza un mayor equilibrio global (Accuracy 72.50%, F1 0.6024).
-
-### 5.3 Análisis Complementario: Regresión Lineal (`morosidad_t`)
-
-Se modela la tasa continua de morosidad para cuantificar la persistencia y la sensibilidad macroeconómica:
-- **$R^2$ Score (Test 2025):** **0.9920** (Train: 0.9712)
-- **Error Absoluto Medio (MAE Test):** **0.1066 pp**
-- **Raíz del Error Cuadrático Medio (RMSE Test):** **0.1449 pp**
-- **Factores Clave:**
-  - `morosidad_lag1` (+1.0515): Dominancia autorregresiva de la cartera crediticia.
-  - `banco_id_Mibanco` (+0.1435): Mayor prima de riesgo estructural en microfinanzas.
-  - `tasa_referencia_lag1` (+0.0710): Mayor costo del dinero presiona la morosidad futura.
-  - `tipo_credito_id_Hipotecario` (-0.1362): Cartera hipotecaria estructuralmente más resiliente que consumo.
-
-### 5.4 Capa de Decisión Operativa (Reglas de Negocio en Test 2025)
-
-Las probabilidades calibradas de la Regresión Logística (modelo óptimo para alerta temprana por su Recall de 83.87%) se transforman en acciones operativas de gestión crediticia para las 120 observaciones del año de prueba 2025:
-
-| Nivel de Riesgo | Banda de Probabilidad | Casos Test 2025 (%) | Acción Operativa Recomendada |
-|:---:|:---:|:---:|:---|
-| **Bajo** | $P < 0.35$ | 18 (15.0%) | Aprobación automática / Monitoreo estándar |
-| **Medio** | $0.35 \le P < 0.65$ | 65 (54.2%) | Revisión manual / Ajuste de tasa y mitigantes |
-| **Alto** | $P \ge 0.65$ | 37 (30.8%) | Rechazo preventivo / Auditoría estricta de cartera |
+- **Dos contenedores PostgreSQL separados (`postgres` vs. `postgres-warehouse`):** Mezclar los metadatos internos del orquestador con los hechos financieros acopla ciclos de vida, *backups* y permisos. Separarlos añade ~`512 MB` de RAM en Compose, pero replica el aislamiento real entre *Control Plane* y *Data Plane*.
+- **Subproceso IPC (`/opt/pipeline-venv`) en lugar de mezclar librerías en Airflow:** Instalar `pandas 3.0.5`, `scikit-learn` y `psycopg` dentro del intérprete de Airflow suele romper restricciones internas del orquestador. Invocar la CLI por subproceso desacopla por completo ambas pilas y permite probar el pipeline sin levantar Airflow.
+- **Almacén inmutable en archivos antes de PostgreSQL:** Publicar primero versiones `v-HASH` selladas con SHA-256 ofrece auditoría exacta de entradas de ML, *rollbacks* instantáneos y una fuente de verdad contra la cual reconciliar matemáticamente cada carga SQL.
+- **DAG manual (`schedule=None`, `max_active_runs=1`) frente a cron abierto:** El estudio cubre la ventana cerrada `2023-01..2025-12` y las publicaciones regulatorias de la SBS no ocurren en un minuto fijo del calendario; el disparo controlado evita corridas vacías y garantiza repetibilidad determinista.
 
 ---
 
-## 6. Visualizaciones Generadas
+## 8. Estructura del Repositorio y Documentación Técnica
 
-Las gráficas de evaluación se exportan automáticamente en `Graficas_Comparativas_Modelos/`:
-- `01_comparativa_metricas_clasificacion.png`: Comparativa de barras agrupadas (Accuracy, Precision, Recall, F1, AUC).
-- `02_matrices_confusion.png`: Matrices de confusión con conteos y porcentajes para Test 2025.
-- `03_cuadro_comparativo_resumen.png`: Tabla gráfica comparativa lista para informes ejecutivos.
-- `04_regresion_lineal_pred_vs_real.png`: Dispersión de morosidad observada vs predicha con banda de identidad ($y = x$).
-- `05_coeficientes_regresion_lineal.png`: Diagrama de impacto de factores explicativos.
+```text
+├── .github/workflows/ci.yml        # CI/CD con 3 jobs paralelos (Lint/Pytest, PostgreSQL 16, Imagen Airflow)
+├── dags/historico_mensual.py       # DAG manual de 7 tareas en Apache Airflow 3.3.2
+├── docker/airflow/                 # Dockerfile fijado por digest, Compose, pipeline.lock y scripts seguros
+├── docs/                           # Documentación de arquitectura, contratos JSON/IPC, DAG y Warehouse
+│   ├── architecture/               # Diagramas End-to-End y CI/CD (fuentes HTML + PNGs claro/oscuro)
+│   └── STACK.md                    # Desglose técnico detallado y justificación capa por capa
+├── src/
+│   ├── data/                       # Extractores resilientes SBS (Excel dinámico) y BCRP (API REST)
+│   ├── features/                   # Panel 340×23, rezagos t-1/t-2 y umbral P75 sin fuga temporal
+│   ├── pipeline/                   # CLI histórica transaccional, manifiestos SHA-256 y puntero LATEST
+│   ├── warehouse/                  # Esquema estrella PostgreSQL 16, cargador ACID, vistas y secretos
+│   ├── orquestacion/               # HistoricoOperator y AdaptadorCLI (IPC, redacción y cancelación)
+│   └── models/                     # Entrenamiento out-of-time (scikit-learn) y reglas operativas
+├── tests/                          # Suite de calidad de datos, anti-leakage, CLI, empaquetado y PG 16
+├── tests_airflow/                  # Pruebas unitarias sobre el SDK real de Apache Airflow 3.3.2
+├── Graficas_Comparativas_Modelos/  # Visualizaciones de evaluación exportadas a 300 DPI
+└── pyproject.toml                  # Definición formal del paquete Python y entry points CLI
+```
 
----
+### Mapa de contratos y especificaciones en `docs/`
 
-## 7. Principios y Calidad de Código
-
-- **Resiliencia ante corrimientos estructurales:** Todos los extractores SBS buscan conceptos y columnas dinámicamente por patrones textuales en encabezados, sin asumir posiciones o índices de celda fijos.
-- **Fail-Fast (Sin fallbacks silenciosos):** Cualquier inconsistencia estructural o período desalineado interrumpe la ejecución mediante excepciones explícitas (`ValueError`).
-- **Garantía Anti-Leakage:** Los rezagos se calculan estrictamente dentro de cada panel (`banco_id`, `tipo_credito_id`), asegurando que ninguna estimación en el mes $t$ tenga acceso a información contemporánea o futura.
+- **[Stack Tecnológico Detallado](docs/STACK.md)** — versiones fijadas, decisiones de diseño y arquitectura por capas.
+- **[Data Warehouse en PostgreSQL 16](docs/warehouse_postgresql.md)** — modelo estrella, linaje causal, reconciliación SQL, timeouts y catálogo `SQLSTATE`.
+- **[DAG `historico_mensual`](docs/dag_historico_mensual.md)** — contrato de las 7 tareas, XCom, política de reintentos y recuperación.
+- **[Evidencia de Validación Airflow + Warehouse](docs/validacion_airflow.md)** — corridas reales E2E en Docker Compose y pruebas de fallo/timeout.
+- **[Contrato JSON de la CLI](docs/cli_historico_json.md)** y **[Adaptador IPC (`AdaptadorCLI`)](docs/adaptador_cli.md)** — interfaz entre Airflow y el pipeline.
+- **[Guía Operativa de Contenedores](docker/airflow/README.md)** y **[Diseño de Infraestructura Docker](docker/airflow/infraestructura.md)**.
