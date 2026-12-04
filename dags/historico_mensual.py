@@ -1,6 +1,6 @@
 """Reproducción histórica manual: un mes independiente desde initial por DagRun."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from airflow.sdk import DAG, Param
 
@@ -38,5 +38,12 @@ with DAG(
     verify_version = HistoricoOperator(task_id="verify_version", operacion="verify",
                                       origen_task_id="publish", retries=0,
                                       do_xcom_push=True, multiple_outputs=False)
+    # Red de seguridad por intento (statement_timeout de PostgreSQL es por sentencia).
+    load_warehouse = HistoricoOperator(task_id="load_warehouse", operacion="load_warehouse",
+                                       origen_task_id="verify_version",
+                                       retries=2,
+                                       retry_delay=timedelta(seconds=30),
+                                       execution_timeout=timedelta(seconds=180),
+                                       do_xcom_push=True, multiple_outputs=False)
 
-    ingest >> verify_ingest >> rebuild >> verify_rebuild >> publish >> verify_version
+    ingest >> verify_ingest >> rebuild >> verify_rebuild >> publish >> verify_version >> load_warehouse

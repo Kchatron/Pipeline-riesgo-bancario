@@ -1,6 +1,7 @@
 """Pruebas con Airflow real y CLI simulada; sin DB, red ni fuentes privadas."""
 
 from copy import deepcopy
+from datetime import timedelta
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import airflow
 from airflow.dag_processing.dagbag import DagBag
 from airflow.exceptions import ParamValidationError
+from airflow.sdk.exceptions import AirflowFailException
 from airflow.serialization.serialized_objects import DagSerialization
 
 from src.orquestacion import adaptador_cli as a, operador_historico as o
@@ -23,10 +25,18 @@ HASH_INGEST = "1" * 64
 HASH_REBUILD = "2" * 64
 HASH_VERSION = "3" * 64
 VERSION = "v-" + HASH_REBUILD
-CADENA = ("ingest", "verify_ingest", "rebuild", "verify_rebuild", "publish", "verify_version")
+CADENA = (
+    "ingest",
+    "verify_ingest",
+    "rebuild",
+    "verify_rebuild",
+    "publish",
+    "verify_version",
+    "load_warehouse",
+)
 
 
-def respuestas():
+def respuestas(already_loaded=False):
     ingest = {"schema_version": 1, "operation": "ingest", "candidate_id": INGEST,
               "manifest_sha256": HASH_INGEST, "path": f"/store/historico/work/{INGEST}",
               "stage": "historical-ingest", "status": "sources-validated", "month": "2024-06",
@@ -38,12 +48,36 @@ def respuestas():
     publish = {"schema_version": 1, "operation": "publish", "version_id": VERSION,
                "manifest_sha256": HASH_VERSION, "path": f"/store/historico/versions/{VERSION}",
                "status": "published", "already_current": False}
+    load_warehouse = {
+        "schema_version": 1,
+        "operation": "load",
+        "status": "already-loaded" if already_loaded else "loaded",
+        "version_id": VERSION,
+        "manifest_sha256": HASH_VERSION,
+        "already_loaded": already_loaded,
+        "previous_warehouse_version_id": None,
+        "publication_base_version_id": None,
+        "filas_insertadas": 0 if already_loaded else 1404,
+        "filas_actualizadas": 0,
+        "filas_sin_cambio": 1404 if already_loaded else 0,
+        "filas_sbs": 1296,
+        "filas_bcrp": 108,
+        "filas_totales": 1404,
+        "nulos": 0,
+        "anclas_verificadas": {"2023-01": "49.820000", "2024-01": "57.450000", "2025-01": "60.430000"},
+        "current_version_id": VERSION,
+        "current_manifest_sha256": HASH_VERSION,
+        "claves_extra_warehouse": 0,
+        "claves_faltantes_warehouse": 0,
+        "diferencia_simetrica_contenido": 0,
+    }
     return {
         "ingest": ingest, "verify_ingest": {**ingest, "operation": "verify"},
         "rebuild": rebuild, "verify_rebuild": {**rebuild, "operation": "verify"}, "publish": publish,
         "verify_version": {"schema_version": 1, "operation": "verify", "version_id": VERSION,
                            "manifest_sha256": HASH_VERSION, "path": publish["path"],
                            "stage": "historical-version", "status": "complete"},
+        "load_warehouse": load_warehouse,
     }
 
 
@@ -68,8 +102,18 @@ class TestHistoricoMensual(unittest.TestCase):
 
     def tarea(self, task_id):
         index = CADENA.index(task_id)
-        return o.HistoricoOperator(task_id=task_id, operacion=("ingest", "verify", "rebuild", "verify", "publish", "verify")[index],
-                                   origen_task_id=None if index == 0 else CADENA[index - 1], retries=0)
+        operaciones = ("ingest", "verify", "rebuild", "verify", "publish", "verify", "load_warehouse")
+        extra = (
+            {"retries": 2, "retry_delay": timedelta(seconds=30), "execution_timeout": timedelta(seconds=180)}
+            if task_id == "load_warehouse"
+            else {"retries": 0}
+        )
+        return o.HistoricoOperator(
+            task_id=task_id,
+            operacion=operaciones[index],
+            origen_task_id=None if index == 0 else CADENA[index - 1],
+            **extra,
+        )
 
     def responder(self, dato, codigo=0, stderr=b""):
         hijo = MagicMock(pid=12345, returncode=codigo)
@@ -92,7 +136,13 @@ class TestHistoricoMensual(unittest.TestCase):
             tarea = self.dag.get_task(task_id)
             self.assertEqual(tarea.downstream_task_ids, set(CADENA[index + 1:index + 2]))
             self.assertEqual(tarea.upstream_task_ids, set(CADENA[max(0, index - 1):index]))
-            self.assertEqual(tarea.retries, 0)
+            if task_id == "load_warehouse":
+                self.assertEqual(tarea.retries, 2)
+                self.assertEqual(tarea.retry_delay, timedelta(seconds=30))
+                self.assertEqual(tarea.execution_timeout, timedelta(seconds=180))
+            else:
+                self.assertEqual(tarea.retries, 0)
+                self.assertIsNone(tarea.execution_timeout)
             self.assertEqual(tarea.trigger_rule, "all_success")
             self.assertTrue(tarea.do_xcom_push)
             self.assertFalse(tarea.multiple_outputs)
@@ -136,19 +186,43 @@ class TestHistoricoMensual(unittest.TestCase):
                 contexto = self.contexto()
                 contexto["ti"].xcom_pull.side_effect = lambda task_ids, key: tokens[task_ids]
                 token = self.dag.get_task(task_id).execute(contexto)
-                campo = "version_id" if task_id in ("publish", "verify_version") else "candidate_id"
-                self.assertEqual(token, {campo: datos[task_id][campo], "manifest_sha256": datos[task_id]["manifest_sha256"]})
+                if task_id == "load_warehouse":
+                    self.assertEqual(
+                        token,
+                        {"version_id": VERSION, "manifest_sha256": HASH_VERSION, "already_loaded": False},
+                    )
+                else:
+                    campo = "version_id" if task_id in ("publish", "verify_version") else "candidate_id"
+                    self.assertEqual(token, {campo: datos[task_id][campo], "manifest_sha256": datos[task_id]["manifest_sha256"]})
                 tokens[task_id] = token
                 if index:
                     contexto["ti"].xcom_pull.assert_called_once_with(task_ids=CADENA[index - 1], key="return_value")
                 contexto["ti"].xcom_push.assert_not_called()
         comandos = [llamada.args[0] for llamada in self.popen.call_args_list]
-        self.assertEqual(len(comandos), 6)
-        self.assertEqual([c[3] for c in comandos], ["ingest", "verify", "rebuild", "verify", "publish", "verify"])
+        self.assertEqual(len(comandos), 7)
+        self.assertEqual([c[3] for c in comandos], ["ingest", "verify", "rebuild", "verify", "publish", "verify", "load"])
         self.assertEqual(comandos[0][-6:], ["--candidate", "initial", "--month", "2024-06", "--sbs-dir", "/sources/sbs"])
         self.assertEqual(comandos[2][-2:], ["--candidate", INGEST])
         self.assertEqual(comandos[4][-2:], ["--candidate", REBUILD])
         self.assertEqual(comandos[5][-2:], ["--version", tokens["publish"]["version_id"]])
+        self.assertEqual(
+            comandos[6],
+            [
+                "/opt/pipeline-python",
+                "-m",
+                "src.warehouse.loader",
+                "load",
+                "--store",
+                "/store/historico",
+                "--version",
+                tokens["verify_version"]["version_id"],
+                "--expected-manifest-sha256",
+                tokens["verify_version"]["manifest_sha256"],
+                "--json",
+            ],
+        )
+        self.assertNotIn("--dsn", comandos[6])
+        self.assertNotIn("LATEST", comandos[6])
         self.assertNotEqual(VERSION, "v-" + HASH_VERSION)  # Hash de paquete != hash de rebuild.
         self.assertFalse(any("resolve" in c for c in comandos))
 
@@ -247,6 +321,104 @@ class TestHistoricoMensual(unittest.TestCase):
         with patch.object(o, "AdaptadorCLI", side_effect=crear):
             with self.assertRaises(a.CancelacionCLI):
                 tarea.execute(self.contexto())
+            adaptador.cancelar.assert_called_once_with()
+            self.assertIsNone(tarea._adaptador)
+
+    def test_load_warehouse_repeticion_mismo_mes_already_loaded(self):
+        dato = respuestas(already_loaded=True)["load_warehouse"]
+        self.responder(dato)
+        token = self.dag.get_task("load_warehouse").execute(
+            self.contexto({"version_id": VERSION, "manifest_sha256": HASH_VERSION})
+        )
+        self.assertEqual(
+            token,
+            {"version_id": VERSION, "manifest_sha256": HASH_VERSION, "already_loaded": True},
+        )
+        self.assertEqual(set(token), {"version_id", "manifest_sha256", "already_loaded"})
+
+    def test_load_warehouse_codigo_5_es_reintentable_incluyendo_libpq_sin_sqlstate(self):
+        casos_transitorios = (
+            json.dumps({
+                "schema_version": 1, "operation": "load", "status": "error",
+                "exit_code": 5, "transient": True, "sqlstate": "55P03", "error": "lock timeout",
+            }).encode(),
+            json.dumps({
+                "schema_version": 1, "operation": "load", "status": "error",
+                "exit_code": 5, "transient": True, "sqlstate": "57014", "error": "statement timeout",
+            }).encode(),
+            b'could not translate host name "postgres-warehouse": Temporary failure in name resolution\n',
+            b'connection to server at "127.0.0.1", port 5432 failed: Connection refused\n',
+        )
+        for stderr_bytes in casos_transitorios:
+            with self.subTest(stderr=stderr_bytes):
+                self.responder(b"", codigo=5, stderr=stderr_bytes)
+                with self.assertRaises(a.ErrorCLI) as exc_info:
+                    self.dag.get_task("load_warehouse").execute(
+                        self.contexto({"version_id": VERSION, "manifest_sha256": HASH_VERSION})
+                    )
+                self.assertNotIsInstance(exc_info.exception, AirflowFailException)
+                self.assertEqual(exc_info.exception.returncode, 5)
+
+    def test_load_warehouse_permanentes_y_contrato_lanzan_airflow_fail_exception(self):
+        origen = {"version_id": VERSION, "manifest_sha256": HASH_VERSION}
+        # Códigos 1, 2, 3, 4 y código 5 con transient=False -> fallo inmediato sin reintentos.
+        for codigo, transient in ((1, False), (2, False), (3, False), (4, False), (5, False)):
+            with self.subTest(codigo=codigo, transient=transient):
+                err_json = json.dumps({
+                    "schema_version": 1, "operation": "load", "status": "error",
+                    "exit_code": codigo, "transient": transient, "sqlstate": "28P01" if codigo == 1 else None,
+                    "error": "fallo permanente",
+                }).encode()
+                self.responder(b"", codigo=codigo, stderr=err_json)
+                with self.assertRaises(AirflowFailException):
+                    self.dag.get_task("load_warehouse").execute(self.contexto(origen))
+
+        # XCom ausente, con candidate_id o campos extra -> AirflowFailException antes del adaptador.
+        for xcom_malo in (
+            None,
+            {},
+            {"candidate_id": REBUILD, "manifest_sha256": HASH_REBUILD},
+            {"version_id": VERSION, "manifest_sha256": HASH_VERSION, "extra": 1},
+        ):
+            with self.subTest(xcom=xcom_malo), patch.object(o, "AdaptadorCLI") as crear:
+                with self.assertRaises(AirflowFailException):
+                    self.dag.get_task("load_warehouse").execute(self.contexto(xcom_malo))
+                crear.assert_not_called()
+
+        # Respuesta JSON con versión/hash alterado o JSON roto -> AirflowFailException.
+        for payload in (b"", b"{}\n{}", {**respuestas()["load_warehouse"], "manifest_sha256": "f" * 64}):
+            with self.subTest(payload=type(payload).__name__):
+                self.responder(payload)
+                with self.assertRaises(AirflowFailException):
+                    self.dag.get_task("load_warehouse").execute(self.contexto(origen))
+
+    def test_load_warehouse_no_filtra_secretos_en_logs_excepciones_ni_xcom(self):
+        secreto = "CLAVE_AIRFLOW_4D_SECRETA_2026!"
+        dsn = f"postgresql://warehouse:{secreto}@postgres-warehouse:5432/riesgo_bancario"
+        origen = {"version_id": VERSION, "manifest_sha256": HASH_VERSION}
+        with patch.dict(os.environ, {"WAREHOUSE_DSN": dsn, "PGPASSWORD": secreto}):
+            self.responder(b"", codigo=1, stderr=f"auth error {dsn} PGPASSWORD={secreto}\n".encode())
+            with self.assertRaises(AirflowFailException) as exc_info:
+                self.dag.get_task("load_warehouse").execute(self.contexto(origen))
+            self.assertNotIn(secreto, str(exc_info.exception))
+
+            self.responder(respuestas()["load_warehouse"])
+            xcom = self.dag.get_task("load_warehouse").execute(self.contexto(origen))
+            self.assertNotIn(secreto, json.dumps(xcom))
+
+    def test_load_warehouse_on_kill_conecta_cancelar(self):
+        tarea = self.tarea("load_warehouse")
+        origen = {"version_id": VERSION, "manifest_sha256": HASH_VERSION}
+        with patch.object(o, "AdaptadorCLI") as crear:
+            adaptador = crear.return_value
+
+            def cancelar_y_responder(*args, **kwargs):
+                tarea.on_kill()
+                return respuestas()["load_warehouse"]
+
+            adaptador.ejecutar.side_effect = cancelar_y_responder
+            with self.assertRaises(a.CancelacionCLI):
+                tarea.execute(self.contexto(origen))
             adaptador.cancelar.assert_called_once_with()
             self.assertIsNone(tarea._adaptador)
 

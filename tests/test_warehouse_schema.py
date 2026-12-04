@@ -186,6 +186,46 @@ def test_clasificacion_sqlstate_y_errores_libpq_sin_sqlstate():
     assert secreto not in sanitizar_secreto(f"PGPASSWORD={secreto} password='{secreto}' {dsn}", secreto)
 
 
+@pytest.mark.parametrize(
+    "mensaje_libpq,sqlstate_esperado",
+    [
+        ("failed to resolve host 'postgres-warehouse': [Errno -2] Name or service not known", "08001"),
+        ("Name or service not known", "08001"),
+        ("nodename nor servname provided, or not known", "08001"),
+        ("getaddrinfo failed", "08001"),
+        ('could not translate host name "postgres-warehouse" to address: Temporary failure in name resolution', "08001"),
+        ("Temporary failure in name resolution", "08001"),
+        ('connection to server at "127.0.0.1", port 5432 failed: Connection refused', "08001"),
+        ("could not connect to server: No such file or directory", "08001"),
+        ("connection timeout expired", "08001"),
+        ("Connection timed out", "08001"),
+        ("Network is unreachable", "08001"),
+        ("No route to host", "08001"),
+        ("Host is unreachable", "08001"),
+        ("server closed the connection unexpectedly", "08006"),
+        ("Connection reset by peer", "08006"),
+        ("the connection is closed", "08006"),
+        ("Software caused connection abort: connection aborted", "08006"),
+        ("Broken pipe", "08006"),
+        ("SSL SYSCALL error: EOF detected", "08006"),
+        ("terminating connection due to administrator command", "08006"),
+    ],
+)
+def test_errores_libpq_red_sin_sqlstate_clasifican_como_transitorios(mensaje_libpq, sqlstate_esperado):
+    """Cada mensaje libpq/psycopg probable de red o DNS sin sqlstate clasifica como código 5 sin secretos."""
+    secreto = "CLAVE_LIBPQ_RED_999!"
+    dsn = f"postgresql://warehouse:{secreto}@postgres-warehouse:5432/riesgo_bancario"
+    exc = psycopg.OperationalError(f"{mensaje_libpq} ({dsn})")
+    assert getattr(exc, "sqlstate", None) is None
+
+    trans, exit_code, msg = clasificar_error_postgres(exc, dsn=dsn)
+    assert trans is True
+    assert exit_code == EXIT_TRANSITORIO
+    assert extraer_sqlstate_postgres(exc, dsn=dsn) == sqlstate_esperado
+    assert sqlstate_esperado in msg
+    assert secreto not in msg
+
+
 def test_puerto_cerrado_local_es_transitorio_y_sin_secreto():
     """Una conexión TCP rechazada (Connection refused) real se clasifica como transitoria (código 5)."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

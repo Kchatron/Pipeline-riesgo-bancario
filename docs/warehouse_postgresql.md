@@ -76,12 +76,15 @@ Cualquier desviación lanza `ValueError` dentro del bloque transaccional y provo
 | `1` | Permanente / Compuerta | Auth fallida (`28P01`, `28000`), BD inexistente (`3D000`), violación de integridad (`23xxx`), reconciliación/anclas fallidas, `--expected-manifest-sha256` distinto, ancestro faltante, DSN ausente | **Sin reintentos** |
 | `2` | Argumentos CLI | Error de sintaxis en `argparse` | **Sin reintentos** |
 | `3` | Versión obsoleta / divergente | `VersionWarehouseObsoleta` | **Sin reintentos** |
-| `5` | Transitorio de conexión/transporte/timeout | Conexión rechazada o caída (`08000`, `08001`, `08003`, `08004`, `08006`, `Connection refused`), servidor iniciando/apagándose (`57P01`, `57P02`, `57P03`), saturación/bloqueo/timeouts (`53300`, `40001`, `40P01`, `55P03`, `57014`, `25P03`) | **Único caso reintentable por el orquestador** |
+| `5` | Transitorio de conexión/transporte/timeout | Conexión rechazada o caída (`08000`, `08001`, `08003`, `08004`, `08006`, `Connection refused`, `failed to resolve host`, `Name or service not known`, `Broken pipe`, `Connection reset`), servidor iniciando/apagándose (`57P01`, `57P02`, `57P03`), saturación/bloqueo/timeouts (`53300`, `40001`, `40P01`, `55P03`, `57014`, `25P03`) | **Único caso reintentable por el orquestador** |
 
-**Política de reintentos y salida JSON de error:**
+**Política de reintentos, cancelación (`SIGTERM`) y salida JSON de error:**
 - La CLI (`loader.py` y `db.py`) ejecuta exactamente **1 intento** por invocación; el orquestador externo (Airflow) es la única capa responsable de decidir si reintenta ante código `5` (sin capa de reintentos interna en la CLI).
+- **Nota sobre errores DNS (`failed to resolve host` / `Name or service not known`):** en Docker Compose un servicio detenido elimina temporalmente su entrada DNS, por lo que estos mensajes se clasifican como `08001` transitorio (código `5`). Como consecuencia explícita, un hostname mal escrito también se reintentará antes de fallar (costo acotado: `2` reintentos en Airflow, `~60 s`).
+- **Cancelación limpia (`SIGTERM`):** `loader.py` fija `client_connection_check_interval = '5s'` a nivel de sesión (`set_config(..., false)`, sin alterar `compose.yml` ni el servidor) e instala un handler mínimo de `SIGTERM` que llama a `conn.cancel()` (`CancelRequest` nativo) y cierra la conexión limpiamente (código `143`, `sqlstate: "57014"`). `AdaptadorCLI` envía `SIGTERM` al grupo de procesos, espera `5 s` de gracia y solo escala a `SIGKILL` si no termina.
+- **Procedimiento ante código `3` tras otra carga:** si el Clear de `load_warehouse` de un `DagRun` antiguo falla con código `3` (`VersionWarehouseObsoleta` → `AirflowFailException`), significa que un `DagRun` posterior ya avanzó `etl_warehouse_estado`. Confirmar el estado vigente con `python -m src.warehouse.loader verify --json`, no forzar la recarga de la versión obsoleta y continuar desde la versión más reciente.
 - En modo `--json`, ante error `stdout` permanece vacío (sin XCom) y `stderr` emite un JSON estructurado (`schema_version`, `operation`, `status: "error"`, `exit_code`, `transient`, `sqlstate`, `error`).
-- **Protección de credenciales:** `sanitizar_secreto()` redacta cualquier URI `postgresql://usuario:***@...`, pares `password=***` y el valor literal o URL-decoded de la contraseña extraída de `WAREHOUSE_DSN` / `PGPASSWORD` antes de escribir en `stderr`, `stdout`, JSON o excepciones.
+- **Protección de credenciales:** `src/warehouse/secretos.py` (módulo puro `stdlib`, reutilizado por `db.py` y `adaptador_cli.py`) redacta cualquier URI `postgresql://usuario:***@...`, pares `password=***` y el valor literal o URL-decoded de la contraseña extraída de `WAREHOUSE_DSN` / `PGPASSWORD` antes de escribir en `stderr`, `stdout`, JSON o excepciones.
 
 ---
 

@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -674,3 +675,119 @@ def test_pg_lock_timeout_en_carga_real_55P03_estado_intacto_y_lock_liberado(
     )
     assert r2["already_loaded"] is False
     assert r2["current_version_id"] == v2["version_id"]
+
+
+def test_pg_sigterm_en_loader_cancela_backend_en_advisory_lock_y_permite_carga_posterior(
+    warehouse_conn, cadena_tres_versiones
+):
+    """El handler SIGTERM del cargador llama a conn.cancel(), libera el backend en PG y cierra limpio."""
+    store, v1, _, _ = cadena_tres_versiones
+    dsn = os.environ["TEST_WAREHOUSE_DSN"]
+    pw_real = psycopg.conninfo.conninfo_to_dict(dsn).get("password", "")
+
+    conn_holder = conectar(dsn)
+    proc = None
+    try:
+        with conn_holder.transaction():
+            with conn_holder.cursor() as cur_h:
+                cur_h.execute("SELECT pg_backend_pid()")
+                holder_pid = cur_h.fetchone()[0]
+                cur_h.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (CLAVE_ADVISORY_LOCK,))
+
+            env_cli = {
+                **os.environ,
+                "WAREHOUSE_DSN": dsn,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                ENV_WAREHOUSE_LOCK_TIMEOUT_MS: "60000",
+                ENV_WAREHOUSE_STATEMENT_TIMEOUT_MS: "90000",
+                ENV_WAREHOUSE_IDLE_IN_TX_TIMEOUT_MS: "90000",
+            }
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "src.warehouse.loader",
+                    "load",
+                    "--store",
+                    str(store),
+                    "--version",
+                    v1["version_id"],
+                    "--expected-manifest-sha256",
+                    v1["manifest_sha256"],
+                    "--json",
+                ],
+                cwd=str(RAIZ),
+                env=env_cli,
+                start_new_session=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            # Esperar hasta observar el backend del loader bloqueado en advisory lock.
+            loader_pg_pid = None
+            limite_espera = time.monotonic() + 15.0
+            while time.monotonic() < limite_espera:
+                with warehouse_conn.transaction():
+                    with warehouse_conn.cursor() as cur_obs:
+                        cur_obs.execute(
+                            """
+                            SELECT pid
+                            FROM pg_stat_activity
+                            WHERE datname = current_database()
+                              AND pid <> %s
+                              AND wait_event = 'advisory'
+                            """,
+                            (holder_pid,),
+                        )
+                        fila = cur_obs.fetchone()
+                if fila is not None:
+                    loader_pg_pid = fila[0]
+                    break
+                time.sleep(0.1)
+            assert loader_pg_pid is not None, "El cargador no apareció bloqueado en advisory lock."
+
+            t_sigterm = time.monotonic()
+            os.killpg(proc.pid, signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=5)
+            duracion_proceso = time.monotonic() - t_sigterm
+
+            assert duracion_proceso < 3.0
+            assert proc.returncode == 128 + int(signal.SIGTERM)
+            assert stdout == ""
+            err_json = json.loads(stderr)
+            assert err_json["status"] == "error"
+            assert err_json["sqlstate"] == "57014"
+            if pw_real:
+                assert pw_real not in stderr
+
+            # Verificar que la sesión backend desaparece rápidamente de pg_stat_activity.
+            desaparecio = False
+            while time.monotonic() - t_sigterm < 5.0:
+                with warehouse_conn.transaction():
+                    with warehouse_conn.cursor() as cur_obs:
+                        cur_obs.execute(
+                            "SELECT 1 FROM pg_stat_activity WHERE pid = %s",
+                            (loader_pg_pid,),
+                        )
+                        if cur_obs.fetchone() is None:
+                            desaparecio = True
+                            break
+                time.sleep(0.1)
+            assert desaparecio, f"Backend PG PID={loader_pg_pid} siguió vivo tras SIGTERM"
+    finally:
+        if proc is not None and proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+        if not conn_holder.closed:
+            conn_holder.close()
+
+    # Una carga normal posterior completa sin bloqueo.
+    res = cargar_version(
+        warehouse_conn,
+        store,
+        version_id=v1["version_id"],
+        expected_manifest_sha256=v1["manifest_sha256"],
+    )
+    assert res["already_loaded"] is False
+    assert res["current_version_id"] == v1["version_id"]

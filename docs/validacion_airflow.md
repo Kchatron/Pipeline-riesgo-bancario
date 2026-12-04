@@ -150,3 +150,22 @@ ni la comprobación de base frente a otros escritores. La prueba local no añade
 DagRuns reales al CI, cuya cobertura sigue siendo build, golden master y SDK.
 También quedan fuera de estas pruebas SIGKILL del propio TaskRunner, procesos
 que abandonen su grupo y un replay acumulativo completo de los 36 meses.
+
+## Validación de la Tarea 4D (`load_warehouse` como 7.ª tarea) — 04/12/2026
+
+Validación real en Docker Compose con proyectos efímeros aislados (`-p` único),
+fuentes SBS y API BCRP reales (`periodo="2024-06"`), `postgres-warehouse` sin
+puertos expuestos (`{"5432/tcp":null}`) y evidencia guardada fuera del repositorio:
+
+- **Corrida base (`-p historico-airflow-fe6a676c5f`, imagen `sha256:71a9c447...`, evidencia `../airflow-dag-4d-e2e-Cl49Sw/`):**
+  - **Escenario 1 (éxito E2E, `manual__4d_s1_ok_2024-06`):** 7/7 tareas en `success`; `load_warehouse` en `1,244 s`, XCom de 3 claves (`already_loaded: false`), `1,404` hechos en PostgreSQL (`v-031b58...`).
+  - **Escenario 2a (Clear solo de `load_warehouse`):** `success` en `1,662 s`, `already_loaded: true`, `1` sola fila en `etl_carga_version` para `v-031b58...`.
+  - **Escenario 2b (segundo DagRun mismo mes, `manual__4d_s2b_repeat_2024-06`):** 7/7 tareas en `success`, avance a `v-44c243...` (`previous_warehouse_version_id = v-031b58...`, `filas_actualizadas: 0`, `filas_sin_cambio: 1,404`).
+  - **Escenario 4 (hash erróneo `"0"*64` solo en XCom efímero, sin tocar almacén):** fallo inmediato en `1,288 s`, código CLI `1` antes de conectar a PostgreSQL → `AirflowFailException`, `0` reintentos, warehouse intacto.
+  - **Hallazgos detectados en la primera corrida:** (1) `docker compose stop postgres-warehouse` produjo `failed to resolve host` en `psycopg` v3 (clasificado inicialmente como código `1`), y (2) ante `execution_timeout=5s` con `SIGKILL` directo, el backend PostgreSQL huérfano vivió `58,40 s` esperando `lock_timeout=60000ms` (aunque `LOADER_PROCS_COUNT=0` en `scheduler`).
+- **Corrida tras corrección de ambos hallazgos (`-p historico-airflow-57b93950ac`, imagen `sha256:99db0d94...`, evidencia `../airflow-dag-4d-fix-e2e-pMxOFD/`):**
+  - **Escenario 3 repetido (`manual__4d_fix_s3_wh_down_2024-06`, `docker compose stop postgres-warehouse`):** tareas 1–6 en `success`; `load_warehouse` recibió código `5` (`SQLSTATE 08001`, `transient: true`) y Airflow ejecutó `attempt=1.log` (`15:16:26Z`), `attempt=2.log` (`15:16:59Z`) y `attempt=3.log` (`15:17:31Z`) antes de terminar en `failed` (estado «publicado pero no cargado»). Al levantar `postgres-warehouse` y hacer Clear solo de `load_warehouse`, el intento posterior (`try_number` observado `4`) recuperó en `success` (`1,978 s`) cargando exactamente `v-ca3d6d6d...`.
+  - **Escenario 5 repetido (`historico_mensual_timeout5s` en DAG temporal fuera del repo, `execution_timeout=5s`, `WAREHOUSE_LOCK_TIMEOUT_MS=60000` y advisory lock retenido):** Airflow disparó `AirflowTaskTimeout` a `15:20:53.648Z`; `AdaptadorCLI` envió `SIGTERM` y el handler del cargador invocó `conn.cancel()` saliendo con código `143` a `15:20:53.904Z` (`0,257 s`); el backend PostgreSQL **PID `442`** desapareció de `pg_stat_activity` en **`≤ 0,51 s`** (frente a `58,40 s` sin corrección), con `LOADER_PROCS_COUNT=0` en `scheduler` y carga normal posterior (`v-50058687...`) en `status: "loaded"`.
+- **Seguridad y limpieza:** `grep` de contraseñas sobre los `34` + `19` archivos de logs de tareas y toda la evidencia externa devolvió `0` coincidencias; `diff -u` tras `down -v` confirmó contenedores y volúmenes preexistentes intactos.
+- **Tiempos reales medidos en los 4 DagRuns completos (`2024-06`, SBS + BCRP reales):**
+  `ingest` `1,401–5,673 s`, `verify_ingest` `0,697–0,971 s`, `rebuild` `1,073–1,416 s`, `verify_rebuild` `0,737–1,247 s`, `publish` `2,030–2,289 s`, `verify_version` `0,849–1,112 s`, `load_warehouse` `1,244–1,662 s`. La incorporación de `execution_timeout` en las 6 tareas previas queda como propuesta para un PR separado.
