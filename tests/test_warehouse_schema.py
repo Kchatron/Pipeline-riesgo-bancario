@@ -21,12 +21,9 @@ from src.warehouse.db import (
     EXIT_TRANSITORIO,
     MAX_TIMEOUT_MS,
     TABLAS_ESQUEMA,
-    ErrorWarehousePermanente,
-    ErrorWarehouseTransitorio,
     aplicar_timeouts_transaccion,
     clasificar_error_postgres,
     conectar,
-    ejecutar_con_reintentos,
     extraer_sqlstate_postgres,
     inicializar_esquema,
     leer_schema_sql,
@@ -145,8 +142,8 @@ def test_resolver_dsn_y_driver_psycopg(monkeypatch):
     assert resolver_dsn(" postgresql://otro@localhost/db ") == "postgresql://otro@localhost/db"
 
 
-def test_clasificacion_sqlstate_y_reintentos_solo_en_transitorios():
-    """Verifica SQLSTATE transitorios vs permanentes, ausencia de secretos y política de reintentos."""
+def test_clasificacion_sqlstate_y_errores_libpq_sin_sqlstate():
+    """Verifica SQLSTATE transitorios vs permanentes, errores libpq sin sqlstate (DNS/refused) y secretos."""
     secreto = "CLAVE_ULTRA_CONFIDENCIAL_991!"
     dsn = f"postgresql://warehouse:{secreto}@db.interno:5432/riesgo_bancario"
 
@@ -164,6 +161,19 @@ def test_clasificacion_sqlstate_y_reintentos_solo_en_transitorios():
         assert code in msg
         assert secreto not in msg
 
+    # Errores libpq sin sqlstate (resolución DNS y conexión rechazada) -> transitorios, código 5, sin secretos.
+    for texto_libpq in (
+        f'could not translate host name "postgres-warehouse" to address: Temporary failure in name resolution ({dsn})',
+        f'connection to server at "127.0.0.1", port 5432 failed: Connection refused ({dsn})',
+    ):
+        exc_libpq = psycopg.OperationalError(texto_libpq)
+        assert getattr(exc_libpq, "sqlstate", None) is None
+        trans, exit_code, msg = clasificar_error_postgres(exc_libpq, dsn=dsn)
+        assert trans is True
+        assert exit_code == EXIT_TRANSITORIO
+        assert extraer_sqlstate_postgres(exc_libpq, dsn=dsn) == "08001"
+        assert secreto not in msg
+
     # Permanentes (auth fallida 28P01, BD inexistente 3D000, integridad 23505) -> False, código 1.
     for code in ("28P01", "28000", "3D000", "23505", "42P01"):
         trans, exit_code, msg = clasificar_error_postgres(
@@ -173,65 +183,27 @@ def test_clasificacion_sqlstate_y_reintentos_solo_en_transitorios():
         assert exit_code == EXIT_PERMANENTE
         assert secreto not in msg
 
-    # Reintentos: en transitorio reintenta hasta tener éxito en el 3.er intento.
-    intentos_trans = []
-
-    def op_transitoria_recuperable():
-        intentos_trans.append(1)
-        if len(intentos_trans) < 3:
-            raise crear_error_pg(f"caida temporal {secreto}", "08006")
-        return "ok"
-
-    assert ejecutar_con_reintentos(op_transitoria_recuperable, max_intentos=3, dsn=dsn) == "ok"
-    assert len(intentos_trans) == 3
-
-    # Si agota intentos en transitorio -> ErrorWarehouseTransitorio (código 5), sin secreto.
-    intentos_agotados = []
-    with pytest.raises(ErrorWarehouseTransitorio) as exc_tr:
-        ejecutar_con_reintentos(
-            lambda: (intentos_agotados.append(1), (_ for _ in ()).throw(crear_error_pg(secreto, "57P03"))),
-            max_intentos=2,
-            dsn=dsn,
-        )
-    assert len(intentos_agotados) == 2
-    assert exc_tr.value.exit_code == EXIT_TRANSITORIO
-    assert secreto not in str(exc_tr.value)
-
-    # En error permanente (28P01 auth fallida) -> 1 solo intento, 0 reintentos!
-    intentos_perm = []
-    with pytest.raises(ErrorWarehousePermanente) as exc_pm:
-        ejecutar_con_reintentos(
-            lambda: (intentos_perm.append(1), (_ for _ in ()).throw(crear_error_pg(secreto, "28P01"))),
-            max_intentos=4,
-            dsn=dsn,
-        )
-    assert len(intentos_perm) == 1
-    assert exc_pm.value.exit_code == EXIT_PERMANENTE
-    assert secreto not in str(exc_pm.value)
     assert secreto not in sanitizar_secreto(f"PGPASSWORD={secreto} password='{secreto}' {dsn}", secreto)
 
 
 def test_puerto_cerrado_local_es_transitorio_y_sin_secreto():
-    """Una conexión TCP rechazada (Connection refused) se clasifica como transitoria (código 5)."""
+    """Una conexión TCP rechazada (Connection refused) real se clasifica como transitoria (código 5)."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         puerto_cerrado = s.getsockname()[1]
 
     secreto = "SECRETO_RED_CERRADA_777"
     dsn = f"postgresql://warehouse:{secreto}@127.0.0.1:{puerto_cerrado}/riesgo_bancario"
-    intentos = 0
-
-    def intentar():
-        nonlocal intentos
-        intentos += 1
+    with pytest.raises(psycopg.OperationalError) as exc_info:
         with conectar(dsn, connect_timeout=2):
             pass
 
-    with pytest.raises(ErrorWarehouseTransitorio) as exc_info:
-        ejecutar_con_reintentos(intentar, max_intentos=2, dsn=dsn)
-    assert intentos == 2
-    assert exc_info.value.exit_code == EXIT_TRANSITORIO
-    assert secreto not in str(exc_info.value)
+    exc = exc_info.value
+    es_trans, codigo, mensaje = clasificar_error_postgres(exc, dsn=dsn)
+    assert es_trans is True
+    assert codigo == EXIT_TRANSITORIO
+    assert extraer_sqlstate_postgres(exc, dsn=dsn) == "08001"
+    assert secreto not in mensaje
 
 
 def test_pg_inicializar_esquema_idempotente_y_verificable(warehouse_conn):
@@ -362,40 +334,30 @@ def test_pg_auth_fallida_y_bd_inexistente_son_permanentes_sin_filtrar_password(
     dsn_mal_auth = f"postgresql://{user}:{pw_falsa}@{host}:{port}/{partes['dbname']}"
 
     with caplog.at_level(logging.DEBUG):
-        intentos_auth = 0
-
-        def probar_auth():
-            nonlocal intentos_auth
-            intentos_auth += 1
+        with pytest.raises(psycopg.OperationalError) as exc_auth:
             with conectar(dsn_mal_auth, connect_timeout=5):
                 pass
 
-        with pytest.raises(ErrorWarehousePermanente) as exc_auth:
-            ejecutar_con_reintentos(probar_auth, max_intentos=3, dsn=dsn_mal_auth)
-
-    assert intentos_auth == 1  # Permanente: cero reintentos
-    assert exc_auth.value.exit_code == EXIT_PERMANENTE
-    assert "28P01" in str(exc_auth.value) or "28000" in str(exc_auth.value)
-    assert pw_falsa not in str(exc_auth.value)
+    es_trans_auth, codigo_auth, msg_auth = clasificar_error_postgres(exc_auth.value, dsn=dsn_mal_auth)
+    assert es_trans_auth is False
+    assert codigo_auth == EXIT_PERMANENTE
+    assert extraer_sqlstate_postgres(exc_auth.value, dsn=dsn_mal_auth) in ("28P01", "28000")
+    assert "28P01" in msg_auth or "28000" in msg_auth
+    assert pw_falsa not in msg_auth
     assert pw_falsa not in caplog.text
 
     dsn_bd_inexistente = f"postgresql://{user}:{pw_real}@{host}:{port}/bd_inexistente_24a"
-    intentos_db = 0
-
-    def probar_bd():
-        nonlocal intentos_db
-        intentos_db += 1
+    with pytest.raises(psycopg.OperationalError) as exc_db:
         with conectar(dsn_bd_inexistente, connect_timeout=5):
             pass
 
-    with pytest.raises(ErrorWarehousePermanente) as exc_db:
-        ejecutar_con_reintentos(probar_bd, max_intentos=3, dsn=dsn_bd_inexistente)
-
-    assert intentos_db == 1
-    assert exc_db.value.exit_code == EXIT_PERMANENTE
-    assert "3D000" in str(exc_db.value)
+    es_trans_db, codigo_db, msg_db = clasificar_error_postgres(exc_db.value, dsn=dsn_bd_inexistente)
+    assert es_trans_db is False
+    assert codigo_db == EXIT_PERMANENTE
+    assert extraer_sqlstate_postgres(exc_db.value, dsn=dsn_bd_inexistente) == "3D000"
+    assert "3D000" in msg_db
     if pw_real:
-        assert pw_real not in str(exc_db.value)
+        assert pw_real not in msg_db
 
 
 def test_pg_integridad_referencial_unicidad_y_checks(warehouse_conn):

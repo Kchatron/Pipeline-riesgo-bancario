@@ -79,7 +79,7 @@ Cualquier desviación lanza `ValueError` dentro del bloque transaccional y provo
 | `5` | Transitorio de conexión/transporte/timeout | Conexión rechazada o caída (`08000`, `08001`, `08003`, `08004`, `08006`, `Connection refused`), servidor iniciando/apagándose (`57P01`, `57P02`, `57P03`), saturación/bloqueo/timeouts (`53300`, `40001`, `40P01`, `55P03`, `57014`, `25P03`) | **Único caso reintentable por el orquestador** |
 
 **Política de reintentos y salida JSON de error:**
-- La CLI (`loader.py` y `db.py`) ejecuta exactamente **1 intento** por invocación; el orquestador externo (Airflow) es el único responsable de decidir si reintenta ante código `5` (`ejecutar_con_reintentos` en `db.py` no está cableado en producción).
+- La CLI (`loader.py` y `db.py`) ejecuta exactamente **1 intento** por invocación; el orquestador externo (Airflow) es la única capa responsable de decidir si reintenta ante código `5` (sin capa de reintentos interna en la CLI).
 - En modo `--json`, ante error `stdout` permanece vacío (sin XCom) y `stderr` emite un JSON estructurado (`schema_version`, `operation`, `status: "error"`, `exit_code`, `transient`, `sqlstate`, `error`).
 - **Protección de credenciales:** `sanitizar_secreto()` redacta cualquier URI `postgresql://usuario:***@...`, pares `password=***` y el valor literal o URL-decoded de la contraseña extraída de `WAREHOUSE_DSN` / `PGPASSWORD` antes de escribir en `stderr`, `stdout`, JSON o excepciones.
 

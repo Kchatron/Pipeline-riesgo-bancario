@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import re
 import sys
-import time
 from urllib.parse import unquote, urlsplit
 
 import psycopg
@@ -93,18 +92,6 @@ _PATRONES_LIBPQ_TRANSITORIOS = (
 _RE_URI_CREDENCIAL = re.compile(r"(postgres(?:ql)?://[^:/@\s]+:)([^@\s]+)(@)", re.IGNORECASE)
 _RE_KV_PASSWORD = re.compile(r"(\b(?:password|PGPASSWORD)\s*=\s*)(?:'[^']*'|\"[^\"]*\"|\S+)", re.IGNORECASE)
 _RE_KV_PASSWORD_CAPTURA = re.compile(r"\bpassword\s*=\s*(?:'([^']*)'|\"([^\"]*)\"|(\S+))", re.IGNORECASE)
-
-
-class ErrorWarehousePermanente(RuntimeError):
-    """Fallo permanente de configuración, autenticación, base inexistente o integridad (código 1)."""
-
-    exit_code = EXIT_PERMANENTE
-
-
-class ErrorWarehouseTransitorio(RuntimeError):
-    """Fallo transitorio de red o disponibilidad de PostgreSQL apto para reintento (código 5)."""
-
-    exit_code = EXIT_TRANSITORIO
 
 
 def extraer_secretos_dsn(dsn: str | None) -> tuple[str, ...]:
@@ -231,31 +218,6 @@ def clasificar_error_postgres(
             return True, EXIT_TRANSITORIO, mensaje_seguro
 
     return False, EXIT_PERMANENTE, mensaje_seguro
-
-
-def ejecutar_con_reintentos(
-    operacion,
-    *,
-    max_intentos: int = 3,
-    espera_segundos: float = 0.0,
-    dsn: str | None = None,
-):
-    """Reintenta exclusivamente ante fallos transitorios de PostgreSQL; aborta en permanentes."""
-    if max_intentos < 1:
-        raise ValueError("max_intentos debe ser >= 1.")
-    intento = 0
-    while True:
-        intento += 1
-        try:
-            return operacion()
-        except psycopg.Error as exc:
-            es_transitorio, _, mensaje_seguro = clasificar_error_postgres(exc, dsn=dsn)
-            if not es_transitorio:
-                raise ErrorWarehousePermanente(mensaje_seguro) from None
-            if intento >= max_intentos:
-                raise ErrorWarehouseTransitorio(mensaje_seguro) from None
-            if espera_segundos > 0:
-                time.sleep(espera_segundos)
 
 
 def leer_schema_sql() -> str:
