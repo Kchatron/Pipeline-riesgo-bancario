@@ -10,13 +10,24 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 import psycopg
 import pytest
 
 from src.pipeline import historico, publicacion
-from src.warehouse.db import conectar, inicializar_esquema
+from src.warehouse.db import (
+    ENV_WAREHOUSE_IDLE_IN_TX_TIMEOUT_MS,
+    ENV_WAREHOUSE_LOCK_TIMEOUT_MS,
+    ENV_WAREHOUSE_STATEMENT_TIMEOUT_MS,
+    EXIT_TRANSITORIO,
+    clasificar_error_postgres,
+    conectar,
+    extraer_sqlstate_postgres,
+    inicializar_esquema,
+)
 from src.warehouse.loader import (
+    CLAVE_ADVISORY_LOCK,
     EXIT_OBSOLETA,
     FILAS_BCRP_ESPERADAS,
     FILAS_SBS_ESPERADAS,
@@ -511,3 +522,155 @@ def test_pg_cli_fallo_autenticacion_no_expone_password_en_stderr_stdout_logs_ni_
     assert proc_obsoleta.returncode == EXIT_OBSOLETA
     assert proc_obsoleta.stdout == ""
     assert "obsoleta" in proc_obsoleta.stderr.lower()
+    err_obsoleta = json.loads(proc_obsoleta.stderr)
+    assert err_obsoleta["sqlstate"] is None
+    assert err_obsoleta["exit_code"] == EXIT_OBSOLETA
+    assert err_obsoleta["transient"] is False
+
+
+def test_cli_rechaza_timeout_invalido_antes_de_conectar_y_emite_json_error(
+    cadena_tres_versiones, monkeypatch, capsys
+):
+    """Un timeout inválido en entorno aborta antes de conectar y emite JSON seguro en stderr."""
+    store, v1, _, _ = cadena_tres_versiones
+    secreto = "CLAVE_TIMEOUT_INVALIDO_2026!"
+    monkeypatch.setenv("WAREHOUSE_DSN", f"postgresql://warehouse:{secreto}@127.0.0.1:5432/riesgo_bancario")
+    monkeypatch.setenv(ENV_WAREHOUSE_LOCK_TIMEOUT_MS, "NaN")
+    monkeypatch.setattr(
+        "src.warehouse.loader.conectar",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("No conectar si timeout es inválido")),
+    )
+
+    codigo = main(["load", "--store", str(store), "--version", v1["version_id"], "--json"])
+    captura = capsys.readouterr()
+    assert codigo == 1
+    assert captura.out == ""
+    err_json = json.loads(captura.err)
+    assert err_json["status"] == "error"
+    assert err_json["exit_code"] == 1
+    assert err_json["transient"] is False
+    assert err_json["sqlstate"] is None
+    assert ENV_WAREHOUSE_LOCK_TIMEOUT_MS in err_json["error"]
+    assert secreto not in captura.err
+    assert secreto not in captura.out
+
+
+def test_pg_lock_timeout_en_carga_real_55P03_estado_intacto_y_lock_liberado(
+    warehouse_conn, cadena_tres_versiones, monkeypatch
+):
+    """Test 2: lock_timeout en carga real falla con 55P03 en tiempo acotado, sin alterar estado ni retener lock."""
+    store, v1, v2, _ = cadena_tres_versiones
+    dsn = os.environ["TEST_WAREHOUSE_DSN"]
+    pw_real = psycopg.conninfo.conninfo_to_dict(dsn).get("password", "")
+
+    # Cargar v1 inicialmente para comprobar luego que tablas y puntero quedan intactos.
+    r1 = cargar_version(
+        warehouse_conn,
+        store,
+        version_id=v1["version_id"],
+        expected_manifest_sha256=v1["manifest_sha256"],
+    )
+    assert r1["current_version_id"] == v1["version_id"]
+
+    # Sesión A retiene el advisory lock transaccional del warehouse.
+    conn_holder = conectar(dsn)
+    try:
+        with conn_holder.transaction():
+            with conn_holder.cursor() as cur_h:
+                cur_h.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (CLAVE_ADVISORY_LOCK,))
+
+            # Configurar lock_timeout pequeño y statement_timeout grande para aislar 55P03.
+            monkeypatch.setenv(ENV_WAREHOUSE_LOCK_TIMEOUT_MS, "250")
+            monkeypatch.setenv(ENV_WAREHOUSE_STATEMENT_TIMEOUT_MS, "30000")
+            monkeypatch.setenv(ENV_WAREHOUSE_IDLE_IN_TX_TIMEOUT_MS, "30000")
+
+            # 2a) Llamada directa a la función real de carga (cargar_version).
+            with conectar(dsn) as conn_blocked:
+                inicio = time.monotonic()
+                with pytest.raises(psycopg.Error) as exc_info:
+                    cargar_version(
+                        conn_blocked,
+                        store,
+                        version_id=v2["version_id"],
+                        expected_manifest_sha256=v2["manifest_sha256"],
+                    )
+                duracion = time.monotonic() - inicio
+
+            exc = exc_info.value
+            assert duracion < 5.0
+            assert extraer_sqlstate_postgres(exc, dsn=dsn) == "55P03"
+            es_trans, codigo, mensaje = clasificar_error_postgres(exc, dsn=dsn)
+            assert es_trans is True
+            assert codigo == EXIT_TRANSITORIO
+            if pw_real:
+                assert pw_real not in mensaje
+
+            # 2b) Llamada real por CLI --json: código 5, stdout vacío, JSON en stderr con sqlstate 55P03 y sin secreto.
+            env_cli = {
+                **os.environ,
+                "WAREHOUSE_DSN": dsn,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                ENV_WAREHOUSE_LOCK_TIMEOUT_MS: "250",
+                ENV_WAREHOUSE_STATEMENT_TIMEOUT_MS: "30000",
+                ENV_WAREHOUSE_IDLE_IN_TX_TIMEOUT_MS: "30000",
+            }
+            inicio_cli = time.monotonic()
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "src.warehouse.loader",
+                    "load",
+                    "--store",
+                    str(store),
+                    "--version",
+                    v2["version_id"],
+                    "--expected-manifest-sha256",
+                    v2["manifest_sha256"],
+                    "--json",
+                ],
+                cwd=str(RAIZ),
+                env=env_cli,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            duracion_cli = time.monotonic() - inicio_cli
+            assert duracion_cli < 10.0
+            assert proc.returncode == EXIT_TRANSITORIO
+            assert proc.stdout == ""
+            err_json = json.loads(proc.stderr)
+            assert err_json["status"] == "error"
+            assert err_json["exit_code"] == EXIT_TRANSITORIO
+            assert err_json["transient"] is True
+            assert err_json["sqlstate"] == "55P03"
+            if pw_real:
+                assert pw_real not in proc.stderr
+                assert pw_real not in proc.stdout
+
+            # Verificar que tablas y puntero permanecen intactos en v1 mientras el lock estuvo retenido.
+            with warehouse_conn.transaction():
+                with warehouse_conn.cursor() as cur_chk:
+                    cur_chk.execute(
+                        "SELECT current_version_id FROM etl_warehouse_estado WHERE id = TRUE"
+                    )
+                    assert cur_chk.fetchone()[0] == v1["version_id"]
+                    cur_chk.execute("SELECT COUNT(*) FROM etl_carga_version")
+                    assert cur_chk.fetchone()[0] == 1
+                    cur_chk.execute("SELECT COUNT(*) FROM fact_indicador_financiero")
+                    assert cur_chk.fetchone()[0] == 1404
+    finally:
+        if not conn_holder.closed:
+            conn_holder.close()
+
+    # Con el lock liberado, una carga posterior de v2 avanza normalmente sin bloqueo.
+    monkeypatch.setenv(ENV_WAREHOUSE_LOCK_TIMEOUT_MS, "5000")
+    r2 = cargar_version(
+        warehouse_conn,
+        store,
+        version_id=v2["version_id"],
+        expected_manifest_sha256=v2["manifest_sha256"],
+    )
+    assert r2["already_loaded"] is False
+    assert r2["current_version_id"] == v2["version_id"]

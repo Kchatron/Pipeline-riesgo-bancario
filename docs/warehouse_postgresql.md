@@ -39,8 +39,13 @@ El esquema estrella (`src/warehouse/schema.sql`) consta de **7 tablas**:
 
 1. **Verificación previa al contacto con la BD (`--expected-manifest-sha256`):**
    - Si se proporciona `--expected-manifest-sha256`, `loader.py` verifica el paquete en disco y compara los 64 caracteres hexadecimales del `manifest.json` **antes** de abrir conexión o iniciar transacción en PostgreSQL. Si difiere, aborta con código `1` sin tocar la base.
-2. **Bloqueo transaccional y lectura del puntero:**
-   - Dentro de `with conn.transaction():`, el cargador adquiere primero `pg_advisory_xact_lock(hashtext('riesgo_bancario.warehouse.load'))` y **recién después** lee `etl_warehouse_estado` (`FOR UPDATE`). Dos cargas simultáneas quedan serializadas sin condiciones de carrera.
+2. **Timeouts transaccionales (`set_config(..., true)`) y bloqueo:**
+   - Como **primera instrucción** dentro de cada transacción explícita en `loader.py` (carga y `verify`) y `db.py` (`inicializar_esquema` y `verify`) —antes de adquirir el advisory lock—, se aplican `lock_timeout`, `statement_timeout` e `idle_in_transaction_session_timeout` con `set_config(..., true)` (alcance estrictamente local a la transacción; `queries.py` queda fuera de este mecanismo).
+   - Son configurables mediante variables de entorno enteras en milisegundos (`> 0` y `<= 3_600_000` ms; rechaza vacío, `NaN`, flotantes, booleanos, `<= 0` y valores por encima del tope):
+     - `WAREHOUSE_LOCK_TIMEOUT_MS` (default **`30000`** = 30 s)
+     - `WAREHOUSE_STATEMENT_TIMEOUT_MS` (default **`60000`** = 60 s)
+     - `WAREHOUSE_IDLE_IN_TX_TIMEOUT_MS` (default **`60000`** = 60 s)
+   - Tras aplicar los timeouts, el cargador adquiere `pg_advisory_xact_lock(hashtext('riesgo_bancario.warehouse.load'))` y **recién después** lee `etl_warehouse_estado` (`FOR UPDATE`). Dos cargas simultáneas quedan serializadas sin condiciones de carrera y acotadas por `lock_timeout`.
 3. **Validación de cadena de ancestros (`publication_base`):**
    - El cargador recorre la cadena `publication_base` en `/store/historico/versions/` verificando la integridad completa de cada ancestro. **Si falta el directorio o `manifest.json` de cualquier ancestro, o su hash no coincide, falla cerrado (código `1`).**
    - Si `current_version_id == version_id`: reconcilia contenido y responde de forma idempotente (`already_loaded: true`, código `0`).
@@ -71,9 +76,12 @@ Cualquier desviación lanza `ValueError` dentro del bloque transaccional y provo
 | `1` | Permanente / Compuerta | Auth fallida (`28P01`, `28000`), BD inexistente (`3D000`), violación de integridad (`23xxx`), reconciliación/anclas fallidas, `--expected-manifest-sha256` distinto, ancestro faltante, DSN ausente | **Sin reintentos** |
 | `2` | Argumentos CLI | Error de sintaxis en `argparse` | **Sin reintentos** |
 | `3` | Versión obsoleta / divergente | `VersionWarehouseObsoleta` | **Sin reintentos** |
-| `5` | Transitorio de conexión/transporte | Conexión rechazada o caída (`08000`, `08001`, `08003`, `08004`, `08006`, `Connection refused`), servidor iniciando/apagándose (`57P01`, `57P02`, `57P03`), saturación/bloqueo temporal (`53300`, `40001`, `40P01`, `55P03`) | **Único caso reintentable** (`ejecutar_con_reintentos`) |
+| `5` | Transitorio de conexión/transporte/timeout | Conexión rechazada o caída (`08000`, `08001`, `08003`, `08004`, `08006`, `Connection refused`), servidor iniciando/apagándose (`57P01`, `57P02`, `57P03`), saturación/bloqueo/timeouts (`53300`, `40001`, `40P01`, `55P03`, `57014`, `25P03`) | **Único caso reintentable por el orquestador** |
 
-**Protección de credenciales:** `sanitizar_secreto()` redacta cualquier URI `postgresql://usuario:***@...`, pares `password=***` y el valor literal o URL-decoded de la contraseña extraída de `WAREHOUSE_DSN` / `PGPASSWORD` antes de escribir en `stderr`, `stdout`, JSON o excepciones.
+**Política de reintentos y salida JSON de error:**
+- La CLI (`loader.py` y `db.py`) ejecuta exactamente **1 intento** por invocación; el orquestador externo (Airflow) es el único responsable de decidir si reintenta ante código `5` (`ejecutar_con_reintentos` en `db.py` no está cableado en producción).
+- En modo `--json`, ante error `stdout` permanece vacío (sin XCom) y `stderr` emite un JSON estructurado (`schema_version`, `operation`, `status: "error"`, `exit_code`, `transient`, `sqlstate`, `error`).
+- **Protección de credenciales:** `sanitizar_secreto()` redacta cualquier URI `postgresql://usuario:***@...`, pares `password=***` y el valor literal o URL-decoded de la contraseña extraída de `WAREHOUSE_DSN` / `PGPASSWORD` antes de escribir en `stderr`, `stdout`, JSON o excepciones.
 
 ---
 

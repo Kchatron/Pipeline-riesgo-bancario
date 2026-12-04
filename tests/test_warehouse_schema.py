@@ -4,24 +4,36 @@ from decimal import Decimal
 import logging
 import os
 import socket
+import time
 
 import psycopg
 from psycopg import errors as pg_errors
 import pytest
 
 from src.warehouse.db import (
+    DEFAULT_IDLE_IN_TX_TIMEOUT_MS,
+    DEFAULT_LOCK_TIMEOUT_MS,
+    DEFAULT_STATEMENT_TIMEOUT_MS,
+    ENV_WAREHOUSE_IDLE_IN_TX_TIMEOUT_MS,
+    ENV_WAREHOUSE_LOCK_TIMEOUT_MS,
+    ENV_WAREHOUSE_STATEMENT_TIMEOUT_MS,
     EXIT_PERMANENTE,
     EXIT_TRANSITORIO,
+    MAX_TIMEOUT_MS,
     TABLAS_ESQUEMA,
     ErrorWarehousePermanente,
     ErrorWarehouseTransitorio,
+    aplicar_timeouts_transaccion,
     clasificar_error_postgres,
     conectar,
     ejecutar_con_reintentos,
+    extraer_sqlstate_postgres,
     inicializar_esquema,
     leer_schema_sql,
     resolver_dsn,
+    resolver_timeouts_ms,
     sanitizar_secreto,
+    validar_timeout_ms,
     verificar_esquema,
 )
 
@@ -142,13 +154,14 @@ def test_clasificacion_sqlstate_y_reintentos_solo_en_transitorios():
         clase = pg_errors.lookup(code)
         return clase(msg)
 
-    # Transitorios (conexión caída/rechazada, servidor iniciando) -> True, código 5.
-    for code in ("08006", "08001", "57P03", "53300", "40001"):
-        trans, exit_code, msg = clasificar_error_postgres(
-            crear_error_pg(f"fallo con {dsn}", code), dsn=dsn
-        )
+    # Transitorios (conexión caída/rechazada, servidor iniciando, timeouts 55P03/57014/25P03) -> True, código 5.
+    for code in ("08006", "08001", "57P03", "53300", "40001", "55P03", "57014", "25P03"):
+        exc = crear_error_pg(f"fallo con {dsn}", code)
+        trans, exit_code, msg = clasificar_error_postgres(exc, dsn=dsn)
         assert trans is True
         assert exit_code == EXIT_TRANSITORIO
+        assert extraer_sqlstate_postgres(exc, dsn=dsn) == code
+        assert code in msg
         assert secreto not in msg
 
     # Permanentes (auth fallida 28P01, BD inexistente 3D000, integridad 23505) -> False, código 1.
@@ -440,3 +453,163 @@ def test_pg_integridad_referencial_unicidad_y_checks(warehouse_conn):
                     """,
                     ("v-" + "b" * 64, HASH_EJEMPLO),
                 )
+
+
+def test_validacion_timeouts_ms_y_variables_entorno(monkeypatch):
+    """Valida defaults, override por entorno y rechazo de vacío, NaN, <=0, float, bool y absurdos."""
+    for var in (
+        ENV_WAREHOUSE_LOCK_TIMEOUT_MS,
+        ENV_WAREHOUSE_STATEMENT_TIMEOUT_MS,
+        ENV_WAREHOUSE_IDLE_IN_TX_TIMEOUT_MS,
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    assert resolver_timeouts_ms() == {
+        "lock_timeout_ms": DEFAULT_LOCK_TIMEOUT_MS,
+        "statement_timeout_ms": DEFAULT_STATEMENT_TIMEOUT_MS,
+        "idle_in_tx_timeout_ms": DEFAULT_IDLE_IN_TX_TIMEOUT_MS,
+    }
+
+    monkeypatch.setenv(ENV_WAREHOUSE_LOCK_TIMEOUT_MS, " 250 ")
+    monkeypatch.setenv(ENV_WAREHOUSE_STATEMENT_TIMEOUT_MS, "1500")
+    monkeypatch.setenv(ENV_WAREHOUSE_IDLE_IN_TX_TIMEOUT_MS, str(MAX_TIMEOUT_MS))
+    assert resolver_timeouts_ms() == {
+        "lock_timeout_ms": 250,
+        "statement_timeout_ms": 1500,
+        "idle_in_tx_timeout_ms": MAX_TIMEOUT_MS,
+    }
+
+    for invalido in (
+        "",
+        "   ",
+        "NaN",
+        "inf",
+        "-inf",
+        "1.5",
+        "30s",
+        "abc",
+        "0",
+        "-1",
+        "-500",
+        str(MAX_TIMEOUT_MS + 1),
+        "999999999",
+    ):
+        monkeypatch.setenv(ENV_WAREHOUSE_LOCK_TIMEOUT_MS, invalido)
+        with pytest.raises(ValueError, match=ENV_WAREHOUSE_LOCK_TIMEOUT_MS):
+            resolver_timeouts_ms()
+
+    for invalido_tipo in (0, -10, 1.5, float("nan"), True, False, MAX_TIMEOUT_MS + 1):
+        with pytest.raises(ValueError):
+            validar_timeout_ms(invalido_tipo, "timeout_prueba")
+
+
+def test_pg_set_config_timeouts_locales_restauran_valor_previo(warehouse_conn):
+    """Test 1: set_config(..., true) aplica dentro de la transacción y restaura el valor previo capturado."""
+    # Comprobar también que falla fuera de transacción explícita.
+    with warehouse_conn.cursor() as cur:
+        with pytest.raises(RuntimeError, match="transacción explícita"):
+            aplicar_timeouts_transaccion(cur)
+
+    # Capturar valores previos reales de la sesión (sin asumir '0').
+    with warehouse_conn.transaction():
+        with warehouse_conn.cursor() as cur:
+            cur.execute("SHOW lock_timeout")
+            prev_lock = cur.fetchone()[0]
+            cur.execute("SHOW statement_timeout")
+            prev_stmt = cur.fetchone()[0]
+            cur.execute("SHOW idle_in_transaction_session_timeout")
+            prev_idle = cur.fetchone()[0]
+
+    # Aplicar timeouts locales distintos dentro de una transacción explícita.
+    with warehouse_conn.transaction():
+        with warehouse_conn.cursor() as cur:
+            aplicado = aplicar_timeouts_transaccion(
+                cur,
+                lock_timeout_ms=1234,
+                statement_timeout_ms=2345,
+                idle_in_tx_timeout_ms=3456,
+            )
+            assert aplicado == {
+                "lock_timeout_ms": 1234,
+                "statement_timeout_ms": 2345,
+                "idle_in_tx_timeout_ms": 3456,
+            }
+            cur.execute("SHOW lock_timeout")
+            assert cur.fetchone()[0] == "1234ms"
+            cur.execute("SHOW statement_timeout")
+            assert cur.fetchone()[0] == "2345ms"
+            cur.execute("SHOW idle_in_transaction_session_timeout")
+            assert cur.fetchone()[0] == "3456ms"
+
+    # Al cerrar la transacción, los valores vuelven exactamente a los previos capturados.
+    with warehouse_conn.transaction():
+        with warehouse_conn.cursor() as cur:
+            cur.execute("SHOW lock_timeout")
+            assert cur.fetchone()[0] == prev_lock
+            cur.execute("SHOW statement_timeout")
+            assert cur.fetchone()[0] == prev_stmt
+            cur.execute("SHOW idle_in_transaction_session_timeout")
+            assert cur.fetchone()[0] == prev_idle
+
+
+def test_pg_statement_timeout_dispara_57014_transitorio_sin_secreto(warehouse_conn):
+    """Test 3: statement_timeout real cancela pg_sleep con SQLSTATE 57014 (transitorio, código 5)."""
+    dsn = os.environ["TEST_WAREHOUSE_DSN"]
+    pw_real = psycopg.conninfo.conninfo_to_dict(dsn).get("password", "")
+
+    inicio = time.monotonic()
+    with pytest.raises(psycopg.Error) as exc_info:
+        with warehouse_conn.transaction():
+            with warehouse_conn.cursor() as cur:
+                aplicar_timeouts_transaccion(
+                    cur,
+                    lock_timeout_ms=10_000,
+                    statement_timeout_ms=200,
+                    idle_in_tx_timeout_ms=10_000,
+                )
+                cur.execute("SELECT pg_sleep(2)")
+    duracion = time.monotonic() - inicio
+
+    exc = exc_info.value
+    assert duracion < 5.0
+    assert extraer_sqlstate_postgres(exc, dsn=dsn) == "57014"
+    es_trans, codigo, mensaje = clasificar_error_postgres(exc, dsn=dsn)
+    assert es_trans is True
+    assert codigo == EXIT_TRANSITORIO
+    assert "57014" in mensaje
+    if pw_real:
+        assert pw_real not in mensaje
+
+
+def test_pg_idle_in_transaction_timeout_dispara_25P03_transitorio_sin_secreto(warehouse_conn):
+    """Test 4: idle_in_transaction_session_timeout real corta sesión con 25P03 (transitorio, código 5)."""
+    dsn = os.environ["TEST_WAREHOUSE_DSN"]
+    pw_real = psycopg.conninfo.conninfo_to_dict(dsn).get("password", "")
+
+    conn_idle = conectar(dsn)
+    try:
+        with pytest.raises(psycopg.Error) as exc_info:
+            with conn_idle.transaction():
+                with conn_idle.cursor() as cur:
+                    aplicar_timeouts_transaccion(
+                        cur,
+                        lock_timeout_ms=10_000,
+                        statement_timeout_ms=10_000,
+                        idle_in_tx_timeout_ms=250,
+                    )
+                    # Holgura suficiente para que PostgreSQL dispare el corte idle-in-transaction.
+                    time.sleep(0.8)
+                    cur.execute("SELECT 1")
+    finally:
+        if not conn_idle.closed:
+            conn_idle.close()
+
+    exc = exc_info.value
+    sqlstate = extraer_sqlstate_postgres(exc, dsn=dsn)
+    es_trans, codigo, mensaje = clasificar_error_postgres(exc, dsn=dsn)
+    assert sqlstate == "25P03"
+    assert es_trans is True
+    assert codigo == EXIT_TRANSITORIO
+    assert "25P03" in mensaje
+    if pw_real:
+        assert pw_real not in mensaje
