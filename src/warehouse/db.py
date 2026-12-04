@@ -80,14 +80,23 @@ _PATRONES_LIBPQ_TRANSITORIOS = (
     "connection refused",
     "could not connect",
     "timeout expired",
+    "connection timed out",
     "server closed the connection unexpectedly",
     "network is unreachable",
     "no route to host",
+    "host is unreachable",
     "connection reset",
     "connection is closed",
+    "connection aborted",
+    "broken pipe",
+    "ssl syscall error: eof detected",
     "terminating connection",
     "temporary failure in name resolution",
     "could not translate host name",
+    "failed to resolve host",
+    "name or service not known",
+    "nodename nor servname provided",
+    "getaddrinfo failed",
 )
 
 
@@ -115,10 +124,16 @@ def _inferir_sqlstate_handshake_libpq(mensaje_inferior: str) -> str | None:
             "connection refused",
             "could not connect",
             "timeout expired",
+            "connection timed out",
             "network is unreachable",
             "no route to host",
+            "host is unreachable",
             "temporary failure in name resolution",
             "could not translate host name",
+            "failed to resolve host",
+            "name or service not known",
+            "nodename nor servname provided",
+            "getaddrinfo failed",
         )
     ):
         return "08001"
@@ -128,6 +143,9 @@ def _inferir_sqlstate_handshake_libpq(mensaje_inferior: str) -> str | None:
             "server closed the connection unexpectedly",
             "connection reset",
             "connection is closed",
+            "connection aborted",
+            "broken pipe",
+            "ssl syscall error: eof detected",
             "terminating connection",
         )
     ):

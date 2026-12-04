@@ -1,6 +1,7 @@
 """Cargador transaccional, linaje causal y reconciliación post-carga en PostgreSQL."""
 
 import argparse
+from contextlib import contextmanager
 import csv
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -8,7 +9,9 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sys
+import threading
 
 import psycopg
 
@@ -44,6 +47,52 @@ FILAS_BCRP_ESPERADAS = 108
 FILAS_TOTALES_ESPERADAS = FILAS_SBS_ESPERADAS + FILAS_BCRP_ESPERADAS
 
 EXIT_OBSOLETA = 3
+EXIT_SIGTERM = 128 + int(signal.SIGTERM)
+CLIENT_CONNECTION_CHECK_INTERVAL = "5s"
+
+
+class _CancelacionSigterm(BaseException):
+    """Interrupción controlada por SIGTERM tras enviar CancelRequest a PostgreSQL."""
+
+
+@contextmanager
+def _sesion_cancelable(conn: psycopg.Connection):
+    """Fija client_connection_check_interval en la sesión e instala handler mínimo de SIGTERM."""
+    with conn.transaction():
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT set_config('client_connection_check_interval', %s, false)",
+                (CLIENT_CONNECTION_CHECK_INTERVAL,),
+            )
+
+    estado = {"sigterm": False}
+    en_hilo_principal = threading.current_thread() is threading.main_thread()
+    anterior = None
+    if en_hilo_principal:
+        def _manejar_sigterm(_signum, _frame):
+            estado["sigterm"] = True
+            try:
+                conn.cancel()
+            except Exception:
+                pass
+            if conn.pgconn.transaction_status != psycopg.pq.TransactionStatus.ACTIVE:
+                raise _CancelacionSigterm(
+                    "Carga cancelada por SIGTERM tras enviar CancelRequest a PostgreSQL."
+                )
+
+        anterior = signal.signal(signal.SIGTERM, _manejar_sigterm)
+    try:
+        try:
+            yield
+        except psycopg.errors.QueryCanceled as error:
+            if estado["sigterm"]:
+                raise _CancelacionSigterm(
+                    "Carga cancelada por SIGTERM tras enviar CancelRequest a PostgreSQL."
+                ) from error
+            raise
+    finally:
+        if en_hilo_principal and anterior is not None:
+            signal.signal(signal.SIGTERM, anterior)
 
 ANCLAS_HISTORICAS = (
     ("2023-01", Decimal("49.82")),
@@ -821,8 +870,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             lote = preparar_lote_desde_version(resuelta, store=args.store)
             with conectar(args.dsn) as conn:
-                inicializar_esquema(conn)
-                resultado = _cargar_lote_en_transaccion(conn, lote)
+                with _sesion_cancelable(conn):
+                    inicializar_esquema(conn)
+                    resultado = _cargar_lote_en_transaccion(conn, lote)
             estado = "already-loaded" if resultado["already_loaded"] else "loaded"
             payload = {"schema_version": 1, "operation": "load", "status": estado, **resultado}
         else:
@@ -833,14 +883,26 @@ def main(argv: list[str] | None = None) -> int:
                 resuelta = resolver_fuente_version(args.store, version_id=args.version)
                 lote = preparar_lote_desde_version(resuelta, store=args.store)
             with conectar(args.dsn) as conn:
-                with conn.transaction():
-                    with conn.cursor() as cur:
-                        aplicar_timeouts_transaccion(cur)
-                    if lote is not None:
-                        verificacion = verificar_reconciliacion_sql(conn, lote)
-                    else:
-                        verificacion = verificar_carga_sql(conn)
+                with _sesion_cancelable(conn):
+                    with conn.transaction():
+                        with conn.cursor() as cur:
+                            aplicar_timeouts_transaccion(cur)
+                        if lote is not None:
+                            verificacion = verificar_reconciliacion_sql(conn, lote)
+                        else:
+                            verificacion = verificar_carga_sql(conn)
             payload = {"schema_version": 1, "operation": "verify", "status": "verified", **verificacion}
+    except _CancelacionSigterm as error:
+        _emitir_error_cli(
+            como_json=args.como_json,
+            operacion=args.comando,
+            codigo=EXIT_SIGTERM,
+            es_transitorio=False,
+            sqlstate="57014",
+            mensaje=str(error),
+            secretos=secretos,
+        )
+        return EXIT_SIGTERM
     except VersionWarehouseObsoleta as error:
         _emitir_error_cli(
             como_json=args.como_json,

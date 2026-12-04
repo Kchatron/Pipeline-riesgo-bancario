@@ -231,7 +231,7 @@ def test_cancelacion_mata_grupo_y_no_emite_exito_aunque_hijo_devuelva_json(proce
     hijo.communicate.side_effect = terminar
     with pytest.raises(a.CancelacionCLI, match="LATEST puede haber cambiado"):
         adaptador.ejecutar("verify", store=STORE)
-    matar.assert_called_once_with(hijo.pid, signal.SIGKILL)
+    matar.assert_called_once_with(hijo.pid, signal.SIGTERM)
 
 
 @pytest.mark.parametrize("interrupcion", [KeyboardInterrupt(), SystemExit(143)])
@@ -243,9 +243,29 @@ def test_interrupcion_espera_hijo_y_propaga_excepcion_original(proceso, monkeypa
     with pytest.raises(type(interrupcion)) as error:
         a.AdaptadorCLI().ejecutar("verify", store=STORE)
     assert error.value is interrupcion
-    matar.assert_called_once_with(hijo.pid, signal.SIGKILL)
+    matar.assert_called_once_with(hijo.pid, signal.SIGTERM)
     assert hijo.communicate.call_count == 2
     assert capsys.readouterr().err == "evidencia tras cancelar\n"
+
+
+def test_interrupcion_escala_a_sigkill_si_hijo_no_termina_tras_gracia(proceso, monkeypatch, capsys):
+    hijo, _ = proceso
+    matar = MagicMock()
+    monkeypatch.setattr(a.os, "killpg", matar)
+    interrupcion = KeyboardInterrupt()
+    hijo.communicate.side_effect = [
+        interrupcion,
+        a.subprocess.TimeoutExpired(cmd=["cli"], timeout=a.GRACIA_CANCELACION_S),
+        (b"", b"forzado con sigkill\n"),
+    ]
+    with pytest.raises(KeyboardInterrupt):
+        a.AdaptadorCLI().ejecutar("verify", store=STORE)
+    assert [llamada.args for llamada in matar.call_args_list] == [
+        (hijo.pid, signal.SIGTERM),
+        (hijo.pid, signal.SIGKILL),
+    ]
+    assert hijo.communicate.call_count == 3
+    assert capsys.readouterr().err == "forzado con sigkill\n"
 
 
 def test_grupo_ya_terminado_no_oculta_interrupcion(proceso, monkeypatch):
@@ -322,7 +342,7 @@ def test_cancelacion_reentrante_en_mismo_hilo_no_bloquea_ni_devuelve_exito(monke
         assert worker.exitcode == 0
         assert informe.get("cancelado") is True, informe
         assert informe["esperas"] == 1 and informe["proceso_liberado"]
-        senal = [12345, int(signal.SIGKILL)]
+        senal = [12345, int(signal.SIGTERM)]
         assert informe["eventos"] == (["arranque", "creado", senal, "esperado"] if momento == "arranque"
                                       else ["arranque", "creado", "esperado", senal])
     finally:
@@ -505,22 +525,28 @@ def test_load_warehouse_parsea_error_json_y_redacta_secretos(proceso, monkeypatc
     assert secreto not in capsys.readouterr().err
 
 
-def test_cancelacion_real_termina_hijo_nieto_y_libera_lock_sin_huerfanos(tmp_path, monkeypatch):
-    """Simula execution_timeout -> cancelar() con subproceso real: cero huérfanos y lock liberado."""
-    lock_file = tmp_path / "warehouse.lock"
-    ready_file = tmp_path / "pids.json"
-    worker_script = tmp_path / "bloqueado.py"
+@pytest.mark.parametrize("ignora_sigterm", [False, True])
+def test_cancelacion_real_termina_hijo_nieto_y_libera_lock_sin_huerfanos(tmp_path, monkeypatch, ignora_sigterm):
+    """Con subproceso real: SIGTERM termina limpio o escala a SIGKILL tras gracia; cero huérfanos y lock libre."""
+    lock_file = tmp_path / f"warehouse_{ignora_sigterm}.lock"
+    ready_file = tmp_path / f"pids_{ignora_sigterm}.json"
+    worker_script = tmp_path / f"bloqueado_{ignora_sigterm}.py"
+    ignorar_linea = "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignora_sigterm else ""
     worker_script.write_text(
-        "import fcntl, json, subprocess, sys, time\n"
+        "import fcntl, json, signal, subprocess, sys, time\n"
+        f"{ignorar_linea}"
         f"fh = open({str(lock_file)!r}, 'w')\n"
         "fcntl.flock(fh.fileno(), fcntl.LOCK_EX)\n"
-        "nieto = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "nieto = subprocess.Popen([sys.executable, '-c', 'import signal, time; "
+        f"{'signal.signal(signal.SIGTERM, signal.SIG_IGN); ' if ignora_sigterm else ''}"
+        "time.sleep(60)'])\n"
         f"open({str(ready_file)!r}, 'w').write(json.dumps({{'child': __import__('os').getpid(), 'grandchild': nieto.pid}}))\n"
         "time.sleep(60)\n",
         encoding="utf-8",
     )
 
     monkeypatch.setattr(a, "DIRECTORIO", str(tmp_path))
+    monkeypatch.setattr(a, "GRACIA_CANCELACION_S", 0.3)
     monkeypatch.setattr(
         a,
         "_argumentos",

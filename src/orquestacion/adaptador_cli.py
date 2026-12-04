@@ -7,7 +7,7 @@ import re
 import signal
 import subprocess
 import sys
-from threading import RLock
+from threading import RLock, Timer
 
 from src.warehouse.secretos import extraer_secretos_dsn, sanitizar_secreto
 
@@ -18,6 +18,7 @@ HASH = r"[0-9a-f]{64}"
 CANDIDATO = r"(?:initial|ingest-[0-9a-f]{32}|rebuild-[0-9a-f]{32})"
 VERSION = rf"v-{HASH}"
 PERIODO_ANCLA = r"[0-9]{4}-(?:0[1-9]|1[0-2])"
+GRACIA_CANCELACION_S = 5.0
 
 
 def _secretos_entorno():
@@ -281,16 +282,37 @@ class AdaptadorCLI:
         self._proceso = None
         self._iniciado = False
         self._cancelado = False
+        self._timer_sigkill = None
+
+    def _enviar_senal_grupo(self, pid, senal):
+        try:
+            os.killpg(pid, senal)
+        except ProcessLookupError:
+            pass  # El grupo ya terminó; no es una reparación del almacén.
+
+    def _escalar_sigkill(self, proceso):
+        with self._lock:
+            if self._proceso is proceso and proceso.poll() is None:
+                self._enviar_senal_grupo(proceso.pid, signal.SIGKILL)
+
+    def _cancelar_timer(self):
+        timer = self._timer_sigkill
+        self._timer_sigkill = None
+        if timer is not None:
+            timer.cancel()
 
     def cancelar(self):
-        """Mata el grupo propio, sin reparar ni borrar evidencia; ejecutar() espera al hijo."""
+        """Envía SIGTERM al grupo propio y programa escalado a SIGKILL tras GRACIA_CANCELACION_S."""
         with self._lock:
             self._cancelado = True
-            if self._proceso is not None:
-                try:
-                    os.killpg(self._proceso.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass  # El grupo ya terminó; no es una reparación del almacén.
+            proceso = self._proceso
+            if proceso is not None:
+                self._enviar_senal_grupo(proceso.pid, signal.SIGTERM)
+                if self._timer_sigkill is None:
+                    timer = Timer(GRACIA_CANCELACION_S, self._escalar_sigkill, args=(proceso,))
+                    timer.daemon = True
+                    timer.start()
+                    self._timer_sigkill = timer
 
     def ejecutar(
         self,
@@ -325,7 +347,12 @@ class AdaptadorCLI:
             except BaseException as error:
                 try:
                     self.cancelar()
-                    _, stderr = self._proceso.communicate()
+                    try:
+                        _, stderr = self._proceso.communicate(timeout=GRACIA_CANCELACION_S)
+                    except subprocess.TimeoutExpired:
+                        with self._lock:
+                            self._enviar_senal_grupo(self._proceso.pid, signal.SIGKILL)
+                        _, stderr = self._proceso.communicate()
                     sys.stderr.write(_sanitizar(stderr.decode("utf-8", errors="replace")))
                 except Exception as limpieza:
                     error.add_note(f"No se pudo confirmar terminación de la CLI: {limpieza}")
@@ -352,4 +379,5 @@ class AdaptadorCLI:
                 return resultado
         finally:
             with self._lock:
+                self._cancelar_timer()
                 self._proceso = None
